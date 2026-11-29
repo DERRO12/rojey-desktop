@@ -1,4 +1,4 @@
-# Rojey POS 2.6.1: how to use
+# Rojey POS 2.7: how to use
 
 Rojey POS 2.5 is a till program for Windows. It has its own database, so it keeps working when there is no internet. It sends everything to your website (pos.rojeycreamery.com) by itself when the internet is back. Nothing on the website needs to change.
 
@@ -77,6 +77,24 @@ Like the website: select a running order and press **Split Bill** (or open *Orde
 4. When nothing is left, the order closes, here and on the website.
 
 Items the kitchen already has are not sent to the kitchen again.
+
+## Backup server (admin)
+
+Every paid sale can also go into a backup database, for example the copy of the website database on your VPS. **The website still gets every order exactly as before.** The backup has its own queue: if the backup is down, the website keeps getting sales; if the website is down, the backup keeps getting them. Sales wait on the till until each one has them, so nothing is lost.
+
+Set it up once on each till: **Settings > 6. Backup server**.
+
+1. Tick **Send every sale to the backup server too**.
+2. SSH address, SSH port, tunnel user and tunnel password: the tunnel-only user made on the VPS (for example `rojeyapp` on port 10087). **Never the server's administrator password.**
+3. Database address `127.0.0.1`, port `3306`, database name (for example `arua`), database user and password (for example `rojey_backup`).
+4. Press **Test connection**. It says how many tables and sales it found, or exactly what is wrong (tunnel password, database password, no such database).
+5. Press **Save backup server**. Sales already on the till are copied first, then every new sale within seconds.
+
+Passwords are kept encrypted on the till; leave a password box empty to keep the saved one. The settings section shows whether the backup is working and how many sales are waiting for it. The green sync button sends to both.
+
+The rows written are the same ones the website writes for a sale (sale, items with full names, modifiers, payments, tables, stock used), so the website's own reports work on the backup database too.
+
+**Reports from the backup:** on the **Sales** screen choose **Show: Backup server**, then the **Report**: *Sales list*, *Summary* (totals, payment methods, order types), *By person*, or *Items sold*. Filter by person, order type, and date and time to the minute.
 
 ## Sales of all tills (admin)
 

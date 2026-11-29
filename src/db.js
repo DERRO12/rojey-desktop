@@ -104,6 +104,8 @@ class Db {
     add('tbl_customers', 'rj_pending', 'INTEGER DEFAULT 0');
     add('tbl_sales', 'uploaded_by', 'INTEGER');     // whose website sign-in uploaded the sale (the website records that person)
     add('tbl_customers', 'phone', 'TEXT');
+    // backup server (2.7): which version of the sale the backup database has
+    add('tbl_sales', 'backup_ver', 'INTEGER'); add('tbl_sales', 'backup_attempts', 'INTEGER DEFAULT 0'); add('tbl_sales', 'backup_error', 'TEXT'); add('tbl_sales', 'backup_at', 'INTEGER');
     this.cols = {};
     for (const t of [...MASTER_TABLES, 'tbl_sales', 'tbl_sales_details', 'tbl_sales_details_modifiers', 'tbl_sale_payments', 'tbl_orders_table']) {
       this.cols[t] = this.db.prepare(`PRAGMA table_info(${t})`).all().map((c) => c.name);
@@ -408,12 +410,22 @@ class Db {
   }
   kotById(id) { return this.db.prepare('SELECT * FROM rj_kot_log WHERE id=?').get(id); }
 
-  purgeSynced(keepDays) {
+  // paid sales the backup database does not have yet (or has an older version of)
+  backupPending(limit = 25) {
+    return this.db.prepare("SELECT id, sale_no, user_id, updated_at, backup_attempts FROM tbl_sales WHERE order_status=3 AND sync_status IN ('pending','synced') AND (backup_ver IS NULL OR backup_ver != updated_at) ORDER BY backup_attempts, created_at LIMIT ?").all(limit);
+  }
+  backupCount() {
+    return this.db.prepare("SELECT COUNT(*) n FROM tbl_sales WHERE order_status=3 AND sync_status IN ('pending','synced') AND (backup_ver IS NULL OR backup_ver != updated_at)").get().n;
+  }
+  backupDone(id, ver) { this.db.prepare('UPDATE tbl_sales SET backup_ver=?, backup_at=?, backup_error=NULL, backup_attempts=0 WHERE id=?').run(ver, Date.now(), id); }
+  backupFailed(id, msg) { this.db.prepare('UPDATE tbl_sales SET backup_attempts=COALESCE(backup_attempts,0)+1, backup_error=? WHERE id=?').run(String(msg || '').slice(0, 300), id); }
+
+  purgeSynced(keepDays, needBackup) {
     const cutoff = Date.now() - Math.max(0, Number(keepDays) || 0) * 86400000;
     // KOT copies go with their orders: only once the order is uploaded and older than the kept days
     try { this.db.prepare("DELETE FROM rj_kot_log WHERE at < ? AND sale_no NOT IN (SELECT sale_no FROM tbl_sales WHERE sync_status IN ('running','pending'))").run(cutoff); } catch { /* */ }
     return this.tx(() => {
-      const ids = this.db.prepare("SELECT id FROM tbl_sales WHERE (sync_status='synced' AND synced_at < ?) OR (sync_status='cancelled' AND updated_at < ?)").all(cutoff, cutoff).map((r) => r.id);
+      const ids = this.db.prepare("SELECT id FROM tbl_sales WHERE (sync_status='synced' AND synced_at < ? AND (? = 0 OR order_status != 3 OR backup_ver = updated_at)) OR (sync_status='cancelled' AND updated_at < ?)").all(cutoff, needBackup ? 1 : 0, cutoff).map((r) => r.id);
       for (const id of ids) {
         this.db.prepare('DELETE FROM tbl_sales_details WHERE sales_id=?').run(id);
         this.db.prepare('DELETE FROM tbl_sales_details_modifiers WHERE sales_id=?').run(id);

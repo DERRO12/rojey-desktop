@@ -14,6 +14,8 @@ const { Server } = require('./server');
 const { parsePosPage, mergeBootstrap, applyPull } = require('./pull');
 const { buildOrderJson, parseServerOrder } = require('./order');
 const { Updater } = require('./updater');
+const { Backup, isNetworkError } = require('./backup');
+let backup = null;
 let updater = null;
 const { Printer } = require('./print');
 const calc = require('./ui/calc');
@@ -129,6 +131,7 @@ function statusPayload() {
     online, ...db.syncCounts(), syncing: state.syncing, lastSync: state.lastSync, lastError: state.lastError,
     lastPull: db.get('last_pull', 0), pulling: state.pulling, lastPullError: state.lastPullError, baseUrl: store.cfg.baseUrl,
     legacyPending: db.legacyPending().length,
+    backup: backup && backup.enabled() ? { on: true, pending: db.backupCount(), ok: bstate.ok, lastError: bstate.lastError, lastAt: bstate.lastAt } : { on: false },
   };
 }
 let statusTimer = null;
@@ -612,7 +615,7 @@ async function syncOnce(limit = 25) {
       await pullRunningOrders().catch((e) => log('running pull failed: ' + e.message));
     }
     // 5) keep the database small
-    const removed = db.purgeSynced(store.cfg.keepSyncedDays);
+    const removed = db.purgeSynced(store.cfg.keepSyncedDays, backup && backup.enabled());
     if (removed) log('removed ' + removed + ' uploaded orders older than ' + store.cfg.keepSyncedDays + ' days');
   } finally {
     if (run === syncRun) { state.syncing = false; pushStatus(); }
@@ -869,7 +872,20 @@ function registerIpc() {
   h('print:retry', (id) => printer.retry(id));
   h('pos:printBill', (id) => { needUser(); need('bill', 'print bills'); const sale = db.saleById(id); if (!sale) throw new Error('Order not found'); printer.receipt({ ...withCustomer(sale), user_name: sale.sync_status === 'running' ? current.name : sale.user_name }, posSettings(), { bill: true }); return { ok: true }; });
   h('sales:list', (f) => { needAdmin(); return db.listSales(f || {}); });
-  h('sync:now', async () => { needUser(); await syncAll(); return statusPayload(); });
+  h('sync:now', async () => { needUser(); await Promise.all([syncAll(), backupAll().catch((e) => log('backup error ' + e.message))]); return statusPayload(); });
+  // backup server (admin)
+  h('backup:get', () => { needAdmin(); return { cfg: publicBackupCfg(), status: statusPayload().backup }; });
+  h('backup:test', async (input) => { needAdmin(); return backup.test(mergeBackupCfg({ ...input, enabled: true })); });
+  h('backup:save', async (input) => {
+    needAdmin();
+    const c = mergeBackupCfg(input || {});
+    if (c.enabled && (!c.dbName || !c.dbUser)) throw new Error('Type the database name and user');
+    store.sec.backup = c; store.saveSecure(); applyBackupCfg(); bstate.retryAt = 0; bstate.lastError = '';
+    log('backup server ' + (c.enabled ? 'on: ' + (c.sshHost ? c.sshUser + '@' + c.sshHost + ':' + c.sshPort + ' -> ' : '') + c.dbName : 'off'));
+    setTimeout(() => backupOnce().catch(() => {}), 50);
+    return { ok: true, cfg: publicBackupCfg() };
+  });
+  h('reports:backup', async (kind, f) => { needAdmin(); return backupReport(kind, f || {}); });
   h('data:refresh', async () => { needUser(); if (!online) throw new Error('No internet'); return pullWith(current.account); });
   h('status', () => statusPayload());
 
@@ -1031,6 +1047,81 @@ async function printerStatus() {
 }
 
 // sales from every till, as the website has them, plus this till's sales that have not reached it yet
+// ---------------------------------------------------------------------------------------------
+// backup server (2.7): every paid sale also goes into the backup database. It has its own queue and
+// retries, so a slow or missing backup never holds up the website, and the website never holds up the backup.
+const bstate = { running: false, started: 0, ok: null, lastError: '', lastAt: 0, retryAt: 0 };
+function backupCfg() { return store.sec.backup || null; }
+function applyBackupCfg() { backup.configure(backupCfg()); }
+function backupMeta(sale) {
+  const s = posSettings();
+  const u = sale.user_id ? db.user(sale.user_id) : null;
+  return { user_id: Number(sale.user_id) || null, designation: u ? u.designation : '', outlet_id: s.outletId || sale.outlet_id || 1, company_id: s.companyId || sale.company_id || 1, counter_id: store.cfg.counterId || sale.counter_id || '', pre_or_post_payment: s.preOrPostPayment || s.pre_or_post_payment || 2 };
+}
+async function backupOnce(limit = 25) {
+  if (!backup || !backup.enabled()) return;
+  if (bstate.running && Date.now() - bstate.started < SYNC_STUCK_MS) return;
+  if (Date.now() < bstate.retryAt) return;
+  bstate.running = true; bstate.started = Date.now();
+  let sent = 0;
+  try {
+    const s = posSettings();
+    for (const p of db.backupPending(limit)) {
+      const sale = db.saleById(p.id);
+      if (!sale) continue;
+      try {
+        await backup.pushSale(buildOrderJson(sale, s), backupMeta(sale));
+        db.backupDone(sale.id, sale.updated_at); sent++;
+        bstate.ok = true; bstate.lastError = ''; bstate.lastAt = Date.now();
+      } catch (e) {
+        const msg = e.message || String(e);
+        db.backupFailed(sale.id, msg); bstate.lastError = sale.sale_no + ': ' + msg; log('backup failed ' + bstate.lastError);
+        if (isNetworkError(e)) { bstate.ok = false; backup.close(); bstate.retryAt = Date.now() + 15000; break; }
+      }
+    }
+    if (sent) { log('backup: ' + sent + ' sale(s) written'); pushStatus(); }
+  } finally { bstate.running = false; }
+  return sent;
+}
+async function backupAll() {
+  if (!backup || !backup.enabled()) return;
+  const t0 = Date.now();
+  while (bstate.running && Date.now() - t0 < 60000) await new Promise((r) => setTimeout(r, 250));
+  bstate.retryAt = 0;
+  for (let i = 0; i < 50; i++) { const before = db.backupCount(); if (!before) break; await backupOnce(200); if (db.backupCount() >= before) break; }
+}
+function publicBackupCfg() {
+  const c = backupCfg() || {};
+  return { enabled: !!c.enabled, sshHost: c.sshHost || '', sshPort: c.sshPort || 22, sshUser: c.sshUser || '', hasSshPassword: !!c.sshPassword, dbHost: c.dbHost || '127.0.0.1', dbPort: c.dbPort || 3306, dbName: c.dbName || '', dbUser: c.dbUser || '', hasDbPassword: !!c.dbPassword };
+}
+function mergeBackupCfg(input) {
+  const old = backupCfg() || {};
+  const c = {
+    enabled: !!input.enabled, sshHost: String(input.sshHost || '').trim(), sshPort: Number(input.sshPort) || 22, sshUser: String(input.sshUser || '').trim(),
+    sshPassword: input.sshPassword ? String(input.sshPassword) : old.sshPassword || '', dbHost: String(input.dbHost || '127.0.0.1').trim(), dbPort: Number(input.dbPort) || 3306,
+    dbName: String(input.dbName || '').trim(), dbUser: String(input.dbUser || '').trim(), dbPassword: input.dbPassword ? String(input.dbPassword) : old.dbPassword || '',
+  };
+  return c;
+}
+
+// reports from the backup database, with the names this till knows
+async function backupReport(kind, f) {
+  if (!backup.enabled()) return { ok: false, error: 'Turn on the backup server in Settings first' };
+  try {
+    const name = (id) => { const u = id ? db.user(id) : null; return u ? u.full_name : (id ? '#' + id : ''); };
+    const r = await backup.report(kind, { ...f, outletId: f.outletId || posSettings().outletId || null });
+    if (kind === 'sales') {
+      const cust = (id) => { if (!id || String(id) === '1') return 'Walk-in Customer'; const row = db.all('tbl_customers', 'id=' + Number(id))[0]; return row ? row.name : '#' + id; };
+      return { ok: true, rows: r.map((x) => ({ ...x, user: name(x.user_id), waiter: name(x.waiter_id), customer: cust(x.customer_id) })), at: Date.now() };
+    }
+    if (kind === 'people') { for (const x of r.totals) x.name = name(x.k); for (const x of r.pays) x.name = name(x.k); }
+    return { ok: true, ...(Array.isArray(r) ? { rows: r } : r), at: Date.now() };
+  } catch (e) {
+    if (isNetworkError(e)) backup.close();
+    return { ok: false, error: 'Backup server: ' + e.message };
+  }
+}
+
 async function webSales(f) {
   const local = db.listSales({ from: f.from, to: f.to, status: 'pending', userId: f.userId || undefined });
   let web = []; let error = '';
@@ -1058,6 +1149,7 @@ app.whenReady().then(() => {
   store = new Store(dir, safeStorage);
   db = new Db(path.join(dir, 'rojey-pos.db'));
   server = new Server(() => store.cfg.baseUrl, log);
+  backup = new Backup(log); applyBackupCfg();
   printer = new Printer(() => store.cfg, log, (e) => send('print-error', e));
   printer.onKot = (k) => db.saveKot({ ...k, userName: current ? current.name : '' });
   updater = new Updater({ app, getCfg: () => store.cfg, log, onState: (st) => { send('update', st); if (st.status === 'ready') setTimeout(autoInstall, 5000); } });
@@ -1070,6 +1162,7 @@ app.whenReady().then(() => {
   probe();
   setInterval(() => probe(), Number(process.env.ROJEY_PROBE_MS) || 10000);
   setInterval(() => syncOnce().catch((e) => log('sync error ' + e.message)), Number(process.env.ROJEY_SYNC_MS) || 3000);
+  setInterval(() => backupOnce().catch((e) => log('backup error ' + e.message)), Number(process.env.ROJEY_SYNC_MS) || 3000);
   // changes made on the website (menu, prices, tables, users, permissions) arrive by themselves
   setInterval(() => { if (current && online && Date.now() - db.get('last_pull', 0) > MASTER_PULL_MS - 1000) backgroundPull(); }, Math.min(MASTER_PULL_MS, 30000));
   setInterval(pushStatus, 5000);

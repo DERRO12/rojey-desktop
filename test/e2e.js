@@ -327,6 +327,8 @@ async function onPage(page, file) { return waitFor(async () => { try { return pa
   await sleep(1500);
   check('still no order uploaded twice by the sync button', queued.every((m) => A.S.sales.get(m.saleNo).times === 1));
 
+  await require('./e2e-backup')({ page, A, call, check, waitFor, onPage, listen });
+
   console.log('changes on the website arrive by themselves');
   A.S.items[1].price = '210.00';
   check('new price shows without doing anything', await waitFor(async () => /210\.00/.test(await page.textContent('#item_11')), 20000), await page.textContent('#item_11'));

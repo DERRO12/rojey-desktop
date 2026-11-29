@@ -104,7 +104,40 @@
     toast('Saved');
     setTimeout(() => api.call('setup:done'), 400);
   };
+  // ------------------------------------------------------------------ backup server (admin)
+  function bkCollect() {
+    return { enabled: $('#bkOn').checked, sshHost: $('#bkSshHost').value, sshPort: $('#bkSshPort').value, sshUser: $('#bkSshUser').value, sshPassword: $('#bkSshPass').value,
+      dbHost: $('#bkDbHost').value, dbPort: $('#bkDbPort').value, dbName: $('#bkDbName').value, dbUser: $('#bkDbUser').value, dbPassword: $('#bkDbPass').value };
+  }
+  function bkStatus(st) {
+    if (!st || !st.on) return 'Off.';
+    return (st.ok === false ? 'Not reachable now: ' + (st.lastError || '') + '. Sales wait on this computer and go up by themselves. ' : st.ok ? 'Working. ' : '') + `Waiting for the backup: ${st.pending}.` + (st.lastAt ? ' Last written: ' + RJ.fmtTime(st.lastAt) + '.' : '');
+  }
+  async function bkLoad() {
+    if (!data || !data.isAdmin) return;
+    const r = await api.call('backup:get'); if (!r || r.ok === false) return;
+    const c = r.cfg; $('#backupSec').style.display = '';
+    $('#bkOn').checked = c.enabled; $('#bkSshHost').value = c.sshHost; $('#bkSshPort').value = c.sshPort || ''; $('#bkSshUser').value = c.sshUser;
+    $('#bkDbHost').value = c.dbHost; $('#bkDbPort').value = c.dbPort || ''; $('#bkDbName').value = c.dbName; $('#bkDbUser').value = c.dbUser;
+    $('#bkSshPass').placeholder = c.hasSshPassword ? '(saved)' : ''; $('#bkDbPass').placeholder = c.hasDbPassword ? '(saved)' : '';
+    $('#bkMsg').textContent = bkStatus(r.status);
+  }
+  $('#bkTest').onclick = async () => {
+    $('#bkMsg').textContent = 'Connecting...';
+    const r = await api.call('backup:test', bkCollect());
+    if (!r || !r.ok) { $('#bkMsg').textContent = 'Not working: ' + ((r && r.error) || 'no answer'); return toast((r && r.error) || 'Not working', 'error', 6000); }
+    $('#bkMsg').textContent = `Connected: ${r.version}, ${r.tables} tables, ${r.sales} sales in it.` + (r.missingOther && r.missingOther.length ? ' Not in it yet: ' + r.missingOther.join(', ') + ' (reports show names from this till).' : '');
+    toast('Backup server works', 'success');
+  };
+  $('#bkSave').onclick = async () => {
+    const r = await api.call('backup:save', bkCollect());
+    if (!r || r.ok === false) return toast((r && r.error) || 'Not saved', 'error', 5000);
+    $('#bkSshPass').value = ''; $('#bkDbPass').value = '';
+    toast('Backup server saved'); bkLoad();
+  };
+  if (window.rojey.on) window.rojey.on('status', (st) => { if (st && st.backup && $('#backupSec').style.display === '') $('#bkMsg').textContent = bkStatus(st.backup); });
+
   $('#back').onclick = () => api.call('setup:done');
   $('#logs').onclick = (e) => { e.preventDefault(); api.call('app:logs'); };
-  load();
+  load().then(bkLoad);
 })();

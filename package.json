@@ -1,13 +1,16 @@
 {
   "name": "rojey-pos",
   "productName": "Rojey POS",
-  "version": "2.6.1",
+  "version": "2.7.0",
   "description": "Rojey POS: standalone offline-first till that syncs with the Rojey (iRestora PLUS) website",
   "main": "src/main.js",
   "author": "Rojey Creamery",
   "license": "UNLICENSED",
   "private": true,
-  "repository": { "type": "git", "url": "https://github.com/DERRO12/rojey-desktop.git" },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/DERRO12/rojey-desktop.git"
+  },
   "scripts": {
     "start": "electron .",
     "test": "node test/e2e.js",
@@ -20,9 +23,26 @@
   "build": {
     "appId": "com.rojeycreamery.pos",
     "productName": "Rojey POS",
-    "files": ["src/**/*", "package.json"],
-    "directories": { "output": "dist" },
-    "win": { "target": ["portable"], "signAndEditExecutable": false, "icon": "build/icon.ico" },
-    "portable": { "artifactName": "RojeyPOS-Portable-${version}.${ext}" }
+    "files": [
+      "src/**/*",
+      "package.json"
+    ],
+    "directories": {
+      "output": "dist"
+    },
+    "win": {
+      "target": [
+        "portable"
+      ],
+      "signAndEditExecutable": false,
+      "icon": "build/icon.ico"
+    },
+    "portable": {
+      "artifactName": "RojeyPOS-Portable-${version}.${ext}"
+    }
+  },
+  "dependencies": {
+    "mysql2": "^3.24.6",
+    "ssh2": "^1.17.0"
   }
 }

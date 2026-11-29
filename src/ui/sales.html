@@ -12,7 +12,10 @@
 <div class="rj-main">
   <div class="rj-card rj-section">
     <div class="rj-row">
-      <label class="rj-field">Show <select id="src"><option value="web">All tills (website)</option><option value="local">This computer</option></select></label>
+      <label class="rj-field">Show <select id="src"><option value="web">All tills (website)</option><option value="backup">Backup server</option><option value="local">This computer</option></select></label>
+      <label class="rj-field" id="repw" style="display:none">Report <select id="rep"><option value="sales">Sales list</option><option value="summary">Summary (Z report)</option><option value="people">By person</option><option value="items">Items sold</option></select></label>
+      <label class="rj-field" id="otw" style="display:none">Order type <select id="ot"><option value="">All</option><option value="1">Dine In</option><option value="2">Take Away</option><option value="3">Delivery</option></select></label>
+      <label class="rj-field" id="wtw" style="display:none">Waiter <select id="wt"><option value="">All</option></select></label>
       <label class="rj-field">Person <select id="who"><option value="">Everyone</option></select></label>
       <label class="rj-field">From date <input type="date" id="fd"></label>
       <label class="rj-field">From time (24h) <input type="text" id="ft" placeholder="00:00" maxlength="5" style="width:90px"></label>

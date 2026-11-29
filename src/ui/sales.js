@@ -34,11 +34,54 @@
         <td>${esc(x.payments || '')}</td><td class="r">${money(x.total)}</td><td><span class="rj-badge ${x.where === 'Website' ? 'synced' : 'pending'}">${esc(x.where)}</span></td></tr>`).join('');
   }
 
+  // reports from the backup server (every till, written there by this app)
+  async function showBackup(quiet) {
+    const f = range(); if (!f) return;
+    if ($('#ot').value) f.orderType = Number($('#ot').value);
+    if ($('#wt').value) f.waiterId = Number($('#wt').value);
+    const kind = $('#rep').value;
+    const r = await api.call('reports:backup', kind, f);
+    $('#bywho').innerHTML = '';
+    if (!r || r.ok === false) { $('#totals').innerHTML = `<span class="rj-warn">${esc((r && r.error) || 'Could not load')}</span>`; $('#tbl').innerHTML = ''; if (!quiet) toast((r && r.error) || 'Could not load', 'error', 5000); return; }
+    const upd = `<span>Updated: <b>${RJ.fmtTime(r.at)}</b></span>`;
+    if (kind === 'sales') {
+      const rows = r.rows; const total = rows.reduce((a, x) => a + C.num(x.total_payable), 0);
+      const per = new Map(); for (const x of rows) { const k = x.user || '-'; const v = per.get(k) || { n: 0, t: 0 }; v.n++; v.t += C.num(x.total_payable); per.set(k, v); }
+      $('#totals').innerHTML = `<span>Sales: <b>${rows.length}</b></span><span>Total: <b>${C.money(total, S)}</b></span>` + upd;
+      $('#bywho').innerHTML = [...per.entries()].sort((a, b) => b[1].t - a[1].t).map(([k, v]) => `<span>${esc(k)}: <b>${v.n}</b> · <b>${C.money(v.t, S)}</b></span>`).join('');
+      $('#tbl').innerHTML = '<tr><th>Date &amp; time</th><th>Order</th><th>Type</th><th>Customer</th><th>Sold by</th><th>Waiter</th><th>Payments</th><th class="r">Discount</th><th class="r">Tax</th><th class="r">Total</th></tr>' +
+        rows.map((x) => `<tr><td>${esc(x.date_time)}</td><td>${esc(x.sale_no)}</td><td>${esc(TYPES[x.order_type] || '')}</td><td>${esc(x.customer || '')}</td><td>${esc(x.user)}</td><td>${esc(x.waiter || '')}</td>
+          <td>${esc(x.payments || '')}</td><td class="r">${money(x.total_discount_amount)}</td><td class="r">${money(x.vat)}</td><td class="r">${money(x.total_payable)}</td></tr>`).join('');
+    } else if (kind === 'items') {
+      const rows = r.rows; const total = rows.reduce((a, x) => a + C.num(x.amount), 0);
+      $('#totals').innerHTML = `<span>Items: <b>${rows.length}</b></span><span>Quantity: <b>${rows.reduce((a, x) => a + C.num(x.qty), 0)}</b></span><span>Amount: <b>${C.money(total, S)}</b></span>` + upd;
+      $('#tbl').innerHTML = '<tr><th>Item</th><th class="r">Quantity</th><th class="r">Amount</th></tr>' + rows.map((x) => `<tr><td>${esc(x.menu_name)}</td><td class="r">${C.num(x.qty)}</td><td class="r">${money(x.amount)}</td></tr>`).join('');
+    } else {
+      const people = kind === 'people';
+      const tot = r.totals || []; const all = tot.reduce((a, x) => ({ n: a.n + C.num(x.n), total: a.total + C.num(x.total), sub: a.sub + C.num(x.sub_total), disc: a.disc + C.num(x.discount), vat: a.vat + C.num(x.vat) }), { n: 0, total: 0, sub: 0, disc: 0, vat: 0 });
+      $('#totals').innerHTML = `<span>Sales: <b>${all.n}</b></span><span>Sub total: <b>${C.money(all.sub, S)}</b></span><span>Discount: <b>${C.money(all.disc, S)}</b></span><span>Tax: <b>${C.money(all.vat, S)}</b></span><span>Total: <b>${C.money(all.total, S)}</b></span>` + upd;
+      const payOf = (k) => (r.pays || []).filter((p) => String(p.k) === String(k)).map((p) => `${esc(p.payment_name)}: <b>${money(p.amount)}</b>`).join(' · ');
+      if (people) {
+        $('#tbl').innerHTML = '<tr><th>Person</th><th class="r">Sales</th><th class="r">Sub total</th><th class="r">Discount</th><th class="r">Tax</th><th class="r">Total</th><th>Payments</th></tr>' +
+          tot.map((x) => `<tr><td>${esc(x.name)}</td><td class="r">${x.n}</td><td class="r">${money(x.sub_total)}</td><td class="r">${money(x.discount)}</td><td class="r">${money(x.vat)}</td><td class="r">${money(x.total)}</td><td>${payOf(x.k)}</td></tr>`).join('');
+      } else {
+        const z = r.z || { taxes: {} };
+        $('#bywho').innerHTML = (r.types || []).map((x) => `<span>${esc(TYPES[x.order_type] || 'Other')}: <b>${x.n}</b> · <b>${C.money(x.total, S)}</b></span>`).join('');
+        const line = (k, v) => `<tr><td>${esc(k)}</td><td class="r">${money(v)}</td></tr>`;
+        $('#tbl').innerHTML = '<tr><th>Summary (like the website Z report)</th><th class="r">Amount</th></tr>' +
+          line('Food sales', z.foods) + line('Modifier sales', z.modifiers) + line('Discount', all.disc) + Object.entries(z.taxes || {}).map(([k, v]) => line(k, v)).join('') +
+          line('Service charge', z.service) + line('Delivery charge', z.delivery) + line('Waiter tips', z.tips) + line('Due (not paid)', tot.reduce((x, y) => x + C.num(y.due), 0)) + line('Total sales', all.total) +
+          '<tr><th>Payment method</th><th class="r">Amount</th></tr>' + (r.pays || []).map((p) => `<tr><td>${esc(p.payment_name)} (${p.n} sales)</td><td class="r">${money(p.amount)}</td></tr>`).join('');
+      }
+    }
+  }
+
   function show(quiet) {
-    const web = $('#src').value === 'web';
-    $('#stw').style.display = web ? 'none' : '';
-    $('#title').textContent = web ? 'Sales on all tills' : 'Sales on this computer';
-    return web ? showWeb(quiet) : showLocal();
+    const src = $('#src').value;
+    $('#stw').style.display = src === 'local' ? '' : 'none';
+    $('#repw').style.display = $('#otw').style.display = $('#wtw').style.display = src === 'backup' ? '' : 'none';
+    $('#title').textContent = src === 'web' ? 'Sales on all tills' : src === 'backup' ? 'Backup server reports' : 'Sales on this computer';
+    return src === 'web' ? showWeb(quiet) : src === 'backup' ? showBackup(quiet) : showLocal();
   }
 
   async function showLocal() {
@@ -66,7 +109,10 @@
   $('#go').onclick = () => show();
   $('#src').onchange = () => show();
   $('#who').onchange = () => show();
-  setInterval(() => { if ($('#src').value === 'web') show(true); }, 15000);
+  $('#rep').onchange = () => show();
+  $('#ot').onchange = () => show();
+  $('#wt').onchange = () => show();
+  setInterval(() => { if ($('#src').value !== 'local') show(true); }, 15000);
   $('#today').onclick = () => { const a = new Date(); a.setHours(0, 0, 0, 0); const b = new Date(); b.setHours(23, 59, 0, 0); setRange(a, b); };
   $('#last24').onclick = () => setRange(new Date(Date.now() - 86400000), new Date());
   $('#all').onclick = () => setRange(null, null);
@@ -74,6 +120,6 @@
   $('#sync').onclick = async () => { const st = await api.call('sync:now'); toast(st.online ? 'Synced' : 'No internet now. Orders will upload by themselves later.', st.online ? 'success' : 'info'); show(); };
   $('#tbl').onclick = async (e) => { const a = e.target.closest('[data-r]'); if (!a) return; e.preventDefault(); const r = await api.call('pos:reprintReceipt', Number(a.dataset.r)); toast(r.ok === false ? r.error : 'Receipt sent to the printer', r.ok === false ? 'error' : 'success'); };
   api.on('status', (st) => { $('#netline').textContent = (st.online ? 'Online' : 'Offline') + ` · waiting to upload: ${st.pending + (st.legacyPending || 0)} · last upload: ${RJ.fmtTime(st.lastSync)}` + (st.lastError ? ' · last problem: ' + st.lastError : ''); });
-  api.call('sales:people').then((list) => { if (Array.isArray(list)) $('#who').innerHTML = '<option value="">Everyone</option>' + list.map((u) => `<option value="${u.id}">${esc(u.name)}</option>`).join(''); });
+  api.call('sales:people').then((list) => { if (Array.isArray(list)) $('#who').innerHTML = '<option value="">Everyone</option>' + list.map((u) => `<option value="${u.id}">${esc(u.name)}</option>`).join(''); if (Array.isArray(list)) $('#wt').innerHTML = '<option value="">All</option>' + list.map((u) => `<option value="${u.id}">${esc(u.name)}</option>`).join(''); });
   api.call('app:state').then((s) => { S = s.settings || {}; if (!(s.status && s.status.online)) $('#src').value = 'local'; $('#today').click(); });
 })();
