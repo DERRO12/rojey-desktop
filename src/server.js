@@ -241,7 +241,7 @@ class Server {
   }
 
   async pullRunning(key, ownNos, allNos) {
-    return this.postJson(key, 'Sale/get_all_running_order_for_new_pc', { sale_no_all: ownNos.join(','), sale_no_all_for_invoice: allNos.join(',') }, 20000);
+    return this.postJson(key, 'Sale/get_all_running_order_for_new_pc', { sale_no_all: ownNos.join(','), sale_no_all_for_invoice: allNos.join(',') }, 10000);
   }
 
   async logout(key) {

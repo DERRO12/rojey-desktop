@@ -158,6 +158,7 @@ function createFakeServer() {
     }
     if (p.startsWith('Sale/') && !S.registerOpen[user.id]) return redirect(res, base + 'Register/openRegister');
     if (p === 'Sale/push_online') {
+      if (S.pushDelayMs) await new Promise((r) => setTimeout(r, S.pushDelayMs));
       S.pushCount++;
       const order = JSON.parse(form.orders);
       // the website decodes payment_object twice

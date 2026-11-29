@@ -45,7 +45,7 @@
     const cur = info.reports.find((x) => x.id === kind);
     const mine = !cur || cur.scope === 'mine';
     $('#whow').style.display = mine || !info.admin ? 'none' : ''; $('#wtw').style.display = mine || !info.admin ? 'none' : '';
-    $('#who_me').textContent = mine ? 'You see the sales you invoiced (' + info.me.name + '). Your role on the website does not give you the whole shop for this report.' : '';
+    $('#who_me').textContent = '';
     try {
       const r = await api.call('reports:run', kind, f, $('#src').value);
       const def = info.reports.find((x) => x.id === kind);
@@ -85,7 +85,7 @@
   return api.call('reports:list').then((r) => {
     if (!r || r.ok === false) { toast((r && r.error) || 'Reports are not available', 'error'); return; }
     info = r; S = r.settings || {};
-    if (!r.reports.length) { toast('Your role on the website no longer allows reports', 'error', 5000); api.call('nav', 'pos'); return; }
+    if (!r.reports.length) { api.call('nav', 'pos'); return; }
     if (!r.reports.some((x) => x.id === kind)) kind = r.reports[0].id;
     if (!r.backup) { if ($('#src').value === 'backup') $('#src').value = r.web ? 'web' : 'local'; $('#src').querySelector('option[value="backup"]').disabled = true; }
     if (!r.web) { if ($('#src').value === 'web') $('#src').value = 'local'; $('#src').querySelector('option[value="web"]').disabled = true; }
@@ -100,5 +100,5 @@
   }
   load(true);
   // a change to the role on the website reaches this screen by itself
-  if (api.on) api.on('perms-changed', () => { load(false); toast('Permissions updated from the website', 'info', 4000); });
+  if (api.on) api.on('perms-changed', () => load(false));
 })();

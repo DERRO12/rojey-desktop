@@ -309,8 +309,8 @@ function can(key) {
   if (!current) return false;
   if (/^admin$/i.test(String(current.role || ''))) return true;
   const a = accessOf(current.userId);
-  if (!a || a[key] === undefined) return true;
-  return !!a[key];
+  if (!a) return true;                    // nothing downloaded from the website yet
+  return !!a[key];                         // exactly the website: a switch the role does not have is not allowed
 }
 function perms() {
   if (!current) return {};
@@ -323,27 +323,6 @@ function perms() {
     orderType: !w, chooseWaiter: !w, waiter: w, admin: !!current.isAdmin, reports: allowedReports().length > 0,
   };
 }
-// "My permissions": every action and report, allowed or not, and where the rule comes from
-const POS_LABELS = [['pos_1', 'placeOrder', 'Place order'], ['pos_3', 'modifyOrder', 'Modify order'], ['pos_2', 'cancelOrder', 'Cancel order'],
-  ['pos_4', 'discount', 'Discount'], ['pos_5', 'charge', 'Service / delivery charge'], ['pos_6', 'tips', 'Tips'], ['pos_7', 'removeSent', 'Remove items already sent to the kitchen'],
-  ['pos_8', 'addCustomer', 'Add customer'], ['pos_9', 'editCustomer', 'Edit customer'], ['pos_10', 'kot', 'KOT'], ['pos_11', 'invoice', 'Create invoice'],
-  ['pos_12', 'bill', 'Print bill'], ['pos_13', 'lastInvoice', 'Print last invoice'], ['pos_25', 'directInvoice', 'Direct invoice']];
-function myPermissions() {
-  const P = perms(); const a = accessOf(current.userId) || {}; const admin = /^admin$/i.test(String(current.role || ''));
-  const w = isWaiter(); const wa = webAccessOf(current.userId);
-  const from = (key) => admin ? 'Admin (everything)' : (a[key] === undefined ? 'Not sent by the website (allowed)' : 'Website role');
-  const pos = POS_LABELS.map(([key, flag, label]) => {
-    const web = admin || a[key] === undefined || !!a[key];
-    return { label, allowed: !!P[flag], from: web && !P[flag] && w ? 'Waiter rule (waiters never take payment, print or cancel)' : from(key) };
-  });
-  const reps = reports.LIST.map((r) => {
-    const sc = reportScope(r);
-    return { label: r.name, allowed: !!sc, scope: sc,
-      from: current.isAdmin ? 'Admin (everything)' : sc === 'all' ? 'Website role' : sc === 'mine' ? (wa ? 'Only your own sales (your role does not have this report on the website)' : 'Only your own sales') : (w ? 'Waiters do not see reports' : wa ? 'Website role' : 'Admins only') };
-  });
-  return { ok: true, name: current.name, role: current.role, designation: current.designation, admin: !!current.isAdmin, pos, reports: reps, refreshedAt: lastPermRefresh || null, webSent: !!wa };
-}
-
 function need(flag, what) { if (!perms()[flag]) throw new Error('You are not allowed to ' + what + '. Ask an admin to give your role this permission on the website.'); }
 
 // ---------------------------------------------------------------------------------------------
@@ -636,11 +615,8 @@ async function syncOnce(limit = 25) {
       if (r.state === 'ok') db.kitchenDone(sale.id, sale.updated_at, k.kitchen_sync);
       else log('running order share failed ' + sale.sale_no + ': ' + r.text);
     }
-    // 4) running orders from other tills
-    if (current && Date.now() - state.lastRunningPull > RUNNING_PULL_MS) {
-      state.lastRunningPull = Date.now();
-      await pullRunningOrders().catch((e) => log('running pull failed: ' + e.message));
-    }
+    // 4) running orders from other tills: their own loop (runningLoop), so a long upload never delays them
+    runningTick();
     // 5) keep the database small
     const removed = db.purgeSynced(store.cfg.keepSyncedDays, backup && backup.enabled());
     if (removed) log('removed ' + removed + ' uploaded orders older than ' + store.cfg.keepSyncedDays + ' days');
@@ -674,6 +650,15 @@ function cashierUserId() {
   return null;
 }
 const missing = new Map();   // sale_no -> how many pulls in a row did not list it
+
+// Running orders from every other till and the web POS, through the website (so any network works).
+// Its own loop, every 2.5 s, independent of uploads; a failed or slow round is simply tried again next tick.
+let runningBusy = false;
+function runningTick() {
+  if (!current || !online || runningBusy || Date.now() - state.lastRunningPull < RUNNING_PULL_MS) return;
+  runningBusy = true; state.lastRunningPull = Date.now();
+  pullRunningOrders().catch((e) => log('running pull failed: ' + e.message)).finally(() => { runningBusy = false; });
+}
 
 async function pullRunningOrders() {
   if (!current) return;
@@ -921,7 +906,6 @@ function registerIpc() {
     return { admin, isAdmin: !!current.isAdmin, me: { id: current.userId, name: current.name }, backup: !!(backup && backup.enabled()), reports: list.map((r) => ({ ...r, onWeb: !!webreports.WEB[r.id] })), web: !!store.cfg.baseUrl, people: admin ? db.all('tbl_users', '1=1', 'full_name').map((u) => ({ id: u.id, name: u.full_name, waiter: String(u.designation || '').toLowerCase() === 'waiter' })) : [], methods: db.all('tbl_payment_methods').map((m) => ({ id: m.id, name: m.name })), settings: posSettings() };
   });
   h('reports:run', async (kind, f, source) => runReport(kind, f || {}, source));
-  h('perms:mine', () => { needUser(); return myPermissions(); });
   h('data:refresh', async () => { needUser(); if (!online) throw new Error('No internet'); return pullWith(current.account); });
   h('status', () => statusPayload());
 
@@ -1143,20 +1127,18 @@ function mergeBackupCfg(input) {
   return c;
 }
 
-// Which reports the signed-in person may open follows their role on the website (tbl_role_access, sent to the
-// till as menu_objects 'view-<report id>'): a report the role is allowed shows the whole shop, as on the website.
-// Without that permission a cashier still sees the sales they invoiced themselves; waiters see nothing.
+// Which reports the signed-in person may open is exactly their role on the website (tbl_role_access, sent to the
+// till as menu_objects 'view-<report id>'), and an allowed report shows the whole shop, as on the website.
 function webAccessOf(userId) {
   const row = db.user(userId);
   try { return row && row.web_access ? JSON.parse(row.web_access) : null; } catch { return null; }
 }
 function reportScope(def) {
   if (!current || !def) return null;
-  if (current.isAdmin) return 'all';
+  if (/^admin$/i.test(String(current.role || ''))) return 'all';          // the website gives role Admin every report
   const wa = webAccessOf(current.userId);
-  if (wa && def.web && wa.includes('view-' + def.web)) return 'all';
-  if (isWaiter()) return null;
-  return def.people ? 'mine' : null;
+  if (!wa) return current.isAdmin ? 'all' : null;                          // not downloaded from the website yet
+  return def.web && wa.includes('view-' + def.web) ? 'all' : null;         // exactly the role's reports on the website
 }
 function allowedReports() { return reports.LIST.map((r) => ({ ...r, scope: reportScope(r) })).filter((r) => r.scope); }
 
@@ -1276,6 +1258,7 @@ app.whenReady().then(() => {
   setInterval(() => backupOnce().catch((e) => log('backup error ' + e.message)), Number(process.env.ROJEY_SYNC_MS) || 3000);
   // changes made on the website (menu, prices, tables, users, permissions) arrive by themselves
   setInterval(() => { if (current && online && Date.now() - db.get('last_pull', 0) > MASTER_PULL_MS - 1000) backgroundPull(); }, Math.min(MASTER_PULL_MS, 30000));
+  setInterval(runningTick, 500);
   setInterval(pushStatus, 5000);
 });
 

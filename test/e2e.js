@@ -335,6 +335,13 @@ async function onPage(page, file) { return waitFor(async () => { try { return pa
   A.S.addRemoteRunning('CJ261122W1-08', 1);
   check('running order from another till shows within seconds', await waitFor(async () => (await page.textContent('#order_details_holder')).includes('CJ261122W1-08'), 10000));
   A.S.kitchen.delete('CJ261122W1-08');
+  // a slow website upload must not hold back running orders from other devices
+  A.S.pushDelayMs = 8000;
+  await call(page, 'pos:save', { action: 'pay', orderType: 2, lines: [{ food_menu_id: 11, qty: 1 }] });
+  await new Promise((r) => setTimeout(r, 800));
+  A.S.addRemoteRunning('CJ261122W1-77', 1);
+  check('a running order from another device shows within seconds even while an upload is slow', await waitFor(async () => (await page.textContent('#order_details_holder')).includes('CJ261122W1-77'), 6000));
+  A.S.pushDelayMs = 0; A.S.kitchen.delete('CJ261122W1-77');
   await waitFor(async () => !(await page.textContent('#order_details_holder')).includes('CJ261122W1-08'), 20000);
   for (const r of await call(page, 'pos:running')) await call(page, 'pos:cancel', r.id);
 
@@ -365,15 +372,12 @@ async function onPage(page, file) { return waitFor(async () => { try { return pa
   check('cashier sale uploaded', await waitFor(() => A.S.sales.has(cj.saleNo)));
   check('register opened by itself', A.S.registerOpens >= 1, A.S.registerOpens);
   check('uploaded as the cashier (id 5)', A.S.sales.get(cj.saleNo).user_id === 5);
-  const cjRep = await call(page, 'reports:run', 'detailed', { userId: 1 }, 'local');
-  check('a cashier sees reports of only their own sales', cjRep.ok && cjRep.tables[0].rows.length >= 1 && cjRep.tables[0].rows.every((r) => r.cashier === 'Cashier Jane'), cjRep);
   const cjList = await call(page, 'reports:list');
   check('a cashier cannot open reports their website role does not allow', (await call(page, 'reports:run', 'cashier', {}, 'local')).ok === false && !cjList.reports.some((r) => r.id === 'cashier'), cjList.reports.map((r) => r.id + ':' + r.scope));
   check('reports the website role allows show the whole shop (food by category, customer due)', cjList.reports.some((r) => r.id === 'foodcat' && r.scope === 'all') && cjList.reports.some((r) => r.id === 'due' && r.scope === 'all'));
-  check('other reports show only their own sales', cjList.reports.some((r) => r.id === 'detailed' && r.scope === 'mine') && cjList.reports.some((r) => r.id === 'z' && r.scope === 'mine'));
+  check('reports the role does not have on the website are not there at all (exactly as the website)', cjList.reports.length === 2 && (await call(page, 'reports:run', 'detailed', {}, 'local')).ok === false, cjList.reports.map((r) => r.id));
   const fcAll = await call(page, 'reports:run', 'foodcat', {}, 'local');
-  const fcMine = await call(page, 'reports:run', 'detailed', {}, 'local');
-  check('an allowed report is not cut to their own sales', fcAll.ok && fcMine.ok, [fcAll.error, fcMine.error]);
+  check('an allowed report runs for the whole shop', fcAll.ok, fcAll.error);
   A.S.users.find((u) => u.id === 5).menu.push('view-314');
   check('a report permission given on the website reaches the till by itself (Z / cashier report)', !!(await waitFor(async () => (await call(page, 'reports:list')).reports.some((r) => r.id === 'cashier' && r.scope === 'all'), 15000)));
   check('and the cashier report then runs', (await call(page, 'reports:run', 'cashier', {}, 'local')).ok === true);
@@ -381,12 +385,7 @@ async function onPage(page, file) { return waitFor(async () => { try { return pa
   check('website reports: the Z report is read from the website with the cashier\'s sign-in', wz.ok && wz.source === 'web' && JSON.stringify(wz.tables).includes('Total Sales') && A.S.reportPosts.some((r) => r.m === 'zReport' && r.user === 5 && /T00:00$/.test(r.form.from_datetime)), wz);
   const wf = await call(page, 'reports:run', 'food', {}, 'web');
   check('website reports: a report the role does not have is refused (by the website too)', wf.ok === false && /not allow/i.test(wf.error), wf);
-  const mp = await call(page, 'perms:mine');
-  check('My permissions lists till actions and reports', mp.ok && mp.pos.some((x) => x.label === 'Discount' && !x.allowed) && mp.reports.some((x) => x.label.startsWith('Sales by cashier') && x.allowed) && mp.webSent, mp);
-  await page.click('#rj_perms');
-  check('My permissions panel opens', await waitFor(async () => /My permissions/.test(await page.textContent('body')) && !!(await page.$('#rj_perm_list table'))));
-  if (process.env.SHOTS) await page.screenshot({ path: require('path').join(process.env.SHOTS, 'my-permissions.png') });
-  await page.keyboard.press('Escape'); await page.evaluate(() => document.querySelectorAll('.rj-modal-wrap, .rj-overlay').forEach((e) => e.remove()));
+  check('no permissions panel for anyone', !(await page.$('#rj_perms')));
   const hoSale = await call(page, 'pos:get', handOver.saleId);
   const hoPaid = await call(page, 'pos:save', { action: 'pay', saleId: handOver.saleId, orderType: 2, waiterId: 8, waiterName: 'Waiter Ann', lines: hoSale.lines.map((l) => ({ id: l.id, food_menu_id: l.food_menu_id, qty: l.qty, kot_qty: l.kot_qty })) });
   check('the person who invoices an order owns the sale here', hoPaid.ok && hoPaid.sale.user_name === 'Cashier Jane' && Number(hoPaid.sale.user_id) === 5, hoPaid);
