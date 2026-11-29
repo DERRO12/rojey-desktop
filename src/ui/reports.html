@@ -1,0 +1,59 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>Rojey POS - Reports</title>
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self' file:; style-src 'self' 'unsafe-inline' file:; font-src 'self' file: data:; script-src 'self' file:; img-src 'self' file: data:">
+  <link rel="stylesheet" href="web/assets/POS/css/lib/font_awesomeV5P/css/pro.min.css">
+  <link rel="stylesheet" href="rojey.css">
+  <style>
+    .rj-rep-grid { display: grid; grid-template-columns: 240px 1fr; gap: 14px; }
+    .rj-rep-list a { display: block; padding: 8px 10px; border-radius: 6px; color: #333; text-decoration: none; font-size: 14px; }
+    .rj-rep-list a.on { background: var(--rj-green, #1a9b5a); color: #fff; }
+    .rj-rep-list a:hover:not(.on) { background: #f0f0f0; }
+    .rj-rep-cards { display: flex; flex-wrap: wrap; gap: 10px; margin: 8px 0; }
+    .rj-rep-cards div { background: #f6f7f9; border-radius: 8px; padding: 8px 14px; min-width: 120px; }
+    .rj-rep-cards b { display: block; font-size: 18px; }
+    .rj-rep-table h4 { margin: 14px 0 6px; }
+    .rj-rep-table tr.tot td { font-weight: bold; border-top: 2px solid #999; }
+    .rj-rep-table tr.bold td { font-weight: bold; }
+    @media (max-width: 900px) { .rj-rep-grid { grid-template-columns: 1fr; } }
+    @media print { .rj-top, .rj-rep-list, #filters, .rj-credit { display: none !important; } .rj-rep-grid { grid-template-columns: 1fr; } }
+  </style>
+</head>
+<body class="rj-page">
+<div class="rj-top"><h2 id="title">Reports</h2><div><button class="rj-btn rj-grey" id="print" type="button"><i class="fas fa-print"></i> Print</button> <button class="rj-btn rj-primary" id="back" type="button">Back to POS (F2)</button></div></div>
+<div class="rj-main">
+  <div class="rj-card rj-section" id="filters">
+    <div class="rj-row">
+      <label class="rj-field">Read from <select id="src"><option value="backup">Backup server (all tills)</option><option value="web">Website (online, as the website shows it)</option><option value="local">This computer</option></select></label>
+      <label class="rj-field" id="whow">Sold by <select id="who"><option value="">Everyone</option></select></label>
+      <label class="rj-field" id="wtw">Waiter <select id="wt"><option value="">All</option></select></label>
+      <label class="rj-field">Order type <select id="ot"><option value="">All</option><option value="1">Dine In</option><option value="2">Take Away</option><option value="3">Delivery</option></select></label>
+      <label class="rj-field">Payment <select id="pm"><option value="">All</option></select></label>
+      <label class="rj-field">From date <input type="date" id="fd"></label>
+      <label class="rj-field">From time (24h) <input type="text" id="ft" placeholder="00:00" maxlength="5" style="width:80px"></label>
+      <label class="rj-field">To date <input type="date" id="td"></label>
+      <label class="rj-field">To time (24h) <input type="text" id="tt" placeholder="23:59" maxlength="5" style="width:80px"></label>
+      <label class="rj-field" id="ordw">Order <select id="ord"><option value="DESC">Top selling first</option><option value="ASC">Least selling first</option></select></label>
+      <button class="rj-btn rj-blue" id="go" type="button">Show</button>
+      <button class="rj-btn rj-grey" id="today" type="button">Today</button>
+      <button class="rj-btn rj-grey" id="yesterday" type="button">Yesterday</button>
+      <button class="rj-btn rj-grey" id="month" type="button">This month</button>
+    </div>
+    <div class="rj-hint" id="who_me"></div>
+  </div>
+  <div class="rj-rep-grid">
+    <div class="rj-card rj-rep-list" id="list"></div>
+    <div class="rj-card">
+      <div class="rj-hint" id="sub"></div>
+      <div class="rj-rep-cards" id="cards"></div>
+      <div class="rj-rep-table" id="out"></div>
+    </div>
+  </div>
+</div>
+<script src="calc.js"></script>
+<script src="common.js"></script>
+<script src="reports.js"></script>
+</body>
+</html>

@@ -47,6 +47,14 @@ function cleanDesign(html) {
 }
 
 // POS permissions the website gives this person (Settings > Role: POS functions pos_1 ... pos_25)
+// The website prints the signed-in person's permissions as window.menu_objects = ['view-159', 'pos_1-73', ...]
+// (Authentication.php builds them from tbl_role_access). Reports use the 'view-<report id>' entries.
+function menuObjects(html) {
+  const m = /menu_objects\s*=\s*(\[[\s\S]*?\])/.exec(html || '');
+  if (!m) return null;
+  return [...m[1].matchAll(/['"]([^'"]+)['"]/g)].map((x) => x[1]);
+}
+
 function posAccess(hid) {
   const out = {}; let any = false;
   for (let n = 1; n <= 30; n++) { const v = hid['pos_' + n]; if (v !== undefined) { out['pos_' + n] = Number(v) ? 1 : 0; any = true; } }
@@ -184,7 +192,7 @@ function parsePosPage(html) {
   return {
     user: {
       id: Number(hid.user_id) || null, full_name: hid.user_name || '', short_name: hid.username_short || '',
-      designation: hid.loggedin_designation || '', role: hid.ur_role || '', pos_access: posAccess(hid),
+      designation: hid.loggedin_designation || '', role: hid.ur_role || '', pos_access: posAccess(hid), web_access: menuObjects(html),
     },
     outlet: { id: Number(hid.outlet_id_indexdb) || null, outlet_name: outletName, address: hid.outlet_address || '', phone: hid.outlet_phone || '', company_id: Number(hid.company_id_indexdb) || null },
     settings: {
@@ -266,7 +274,7 @@ function applyPull(db, parsed) {
       db.upsert('tbl_users', { id: w.id, full_name: w.full_name, is_waiter: 1, ...(ex ? {} : { designation: 'Waiter' }) });
     }
     if (parsed.user && parsed.user.id) {
-      db.upsert('tbl_users', { id: parsed.user.id, full_name: parsed.user.full_name, short_name: parsed.user.short_name, designation: parsed.user.designation, role: parsed.user.role, pos_access: parsed.user.pos_access ? JSON.stringify(parsed.user.pos_access) : null });
+      db.upsert('tbl_users', { id: parsed.user.id, full_name: parsed.user.full_name, short_name: parsed.user.short_name, designation: parsed.user.designation, role: parsed.user.role, pos_access: parsed.user.pos_access ? JSON.stringify(parsed.user.pos_access) : null, web_access: parsed.user.web_access ? JSON.stringify(parsed.user.web_access) : null });
     }
     if (parsed.outlet && parsed.outlet.id) db.upsert('tbl_outlets', parsed.outlet);
     const prev = db.get('pos_settings', {}) || {};

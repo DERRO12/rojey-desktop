@@ -101,6 +101,7 @@ class Db {
     const add = (t, c, type) => { const have = this.db.prepare(`PRAGMA table_info(${t})`).all().map((x) => x.name); if (!have.includes(c)) this.db.exec(`ALTER TABLE ${t} ADD COLUMN ${c} ${type}`); };
     for (const c of ['table_design_content', 'floor_bg_color', 'ordered_bg_color', 'ordered_border_color', 'ordered_text_color']) add('tbl_areas', c, 'TEXT');
     add('tbl_users', 'pos_access', 'TEXT');
+    add('tbl_users', 'web_access', 'TEXT');   // 2.7.1: the website's menu_objects (report permissions)
     add('tbl_customers', 'rj_pending', 'INTEGER DEFAULT 0');
     add('tbl_sales', 'uploaded_by', 'INTEGER');     // whose website sign-in uploaded the sale (the website records that person)
     add('tbl_customers', 'phone', 'TEXT');
@@ -412,10 +413,14 @@ class Db {
 
   // paid sales the backup database does not have yet (or has an older version of)
   backupPending(limit = 25) {
-    return this.db.prepare("SELECT id, sale_no, user_id, updated_at, backup_attempts FROM tbl_sales WHERE order_status=3 AND sync_status IN ('pending','synced') AND (backup_ver IS NULL OR backup_ver != updated_at) ORDER BY backup_attempts, created_at LIMIT ?").all(limit);
+    // paid sales, running orders (every change), and running orders cancelled after the backup had them
+    return this.db.prepare(`SELECT id, sale_no, user_id, updated_at, backup_attempts FROM tbl_sales WHERE (backup_ver IS NULL OR backup_ver != updated_at)
+      AND ((order_status=3 AND sync_status IN ('pending','synced')) OR sync_status='running' OR (sync_status='cancelled' AND backup_ver IS NOT NULL))
+      ORDER BY backup_attempts, (sync_status='running') DESC, created_at LIMIT ?`).all(limit);
   }
   backupCount() {
-    return this.db.prepare("SELECT COUNT(*) n FROM tbl_sales WHERE order_status=3 AND sync_status IN ('pending','synced') AND (backup_ver IS NULL OR backup_ver != updated_at)").get().n;
+    return this.db.prepare(`SELECT COUNT(*) n FROM tbl_sales WHERE (backup_ver IS NULL OR backup_ver != updated_at)
+      AND ((order_status=3 AND sync_status IN ('pending','synced')) OR sync_status='running' OR (sync_status='cancelled' AND backup_ver IS NOT NULL))`).get().n;
   }
   backupDone(id, ver) { this.db.prepare('UPDATE tbl_sales SET backup_ver=?, backup_at=?, backup_error=NULL, backup_attempts=0 WHERE id=?').run(ver, Date.now(), id); }
   backupFailed(id, msg) { this.db.prepare('UPDATE tbl_sales SET backup_attempts=COALESCE(backup_attempts,0)+1, backup_error=? WHERE id=?').run(String(msg || '').slice(0, 300), id); }

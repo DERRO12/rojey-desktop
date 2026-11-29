@@ -59,10 +59,25 @@
     const hide = (sel, on) => $$(sel).forEach((e) => { e.style.display = on ? 'none' : ''; });
     // waiters: like the website, payment, printing and cancelling are hidden
     hide('#direct_invoice, #rj_bill_now, #rj_kot, #rj_split, #create_invoice_and_close, #create_bill_and_close, #cancel_order_button, #print_last_invoice', !!p.waiter);
+    hide('#rj_reports_li', p.reports === false);
     hide('.main_top .selected__btn_c', p.orderType === false);
     hide('#rj_order_options', p.discount === false && p.charge === false && p.tips === false);
     $('#select_waiter').disabled = p.chooseWaiter === false;
     if ($('#rj_waiter_pick')) waiterPicker();
+  }
+
+  async function fillPermissions() {
+    const box = $('#rj_perm_list'); if (!box) return;
+    const r = await api.call('perms:mine');
+    if (!r || r.ok === false) { box.innerHTML = `<p class="rj-warn">${esc((r && r.error) || 'Could not load')}</p>`; return; }
+    const row = (x) => `<tr><td>${esc(x.label)}</td><td class="${x.allowed ? 'rj-ok' : 'rj-bad'}">${x.allowed ? (x.scope === 'mine' ? 'Your sales only' : 'Allowed') : 'Not allowed'}</td><td class="rj-hint">${esc(x.from)}</td></tr>`;
+    box.innerHTML = `<p>${esc(r.name)} · role ${esc(r.role || '-')}${r.designation ? ' · ' + esc(r.designation) : ''}${r.admin ? ' · admin' : ''}</p>
+      <p class="rj-hint">Set on the website (Role). Changes reach this till by themselves within about 30 seconds. Last checked: ${r.refreshedAt ? RJ.fmtTime(r.refreshedAt) : 'not yet'}.${r.webSent || r.admin ? '' : ' The website has not sent report permissions yet.'}</p>
+      <table class="rj-table"><tr><th>On the till</th><th></th><th>Why</th></tr>${r.pos.map(row).join('')}</table>
+      <h4>Reports</h4><table class="rj-table"><tr><th>Report</th><th></th><th>Why</th></tr>${r.reports.map(row).join('')}</table>`;
+  }
+  function showPermissions() {
+    modal({ title: 'My permissions', wide: true, body: '<div id="rj_perm_list">Loading…</div>', onOpen: fillPermissions, buttons: [{ text: 'Close', cls: 'rj-grey', onClick: (close) => close() }] });
   }
 
   function fillSelects() {
@@ -937,6 +952,9 @@
 
     $('#rj_logout').addEventListener('click', async (e) => { e.preventDefault(); try { sessionStorage.clear(); } catch { /* */ } await api.call('auth:logout'); });
     $('#rj_sales').addEventListener('click', (e) => { e.preventDefault(); api.call('nav', 'sales'); });
+    $('#rj_perms').addEventListener('click', (e) => { e.preventDefault(); showPermissions(); });
+    api.on('perms-changed', (u) => { if (u) { user = u; applyPerms(); } toast('Permissions updated from the website', 'info', 4000); if ($('#rj_perm_list')) fillPermissions(); });
+    $('#rj_reports').addEventListener('click', async (e) => { e.preventDefault(); const r = await api.call('nav', 'reports'); if (r && r.ok === false) toast(r.error, 'error'); });
     $('#rj_settings').addEventListener('click', async (e) => { e.preventDefault(); const r = await api.call('nav', 'setup'); if (r.ok === false) toast(r.error, 'error'); });
     $('#rj_fullscreen').addEventListener('click', (e) => { e.preventDefault(); api.call('app:fullscreen'); });
     $('#rj_refresh').addEventListener('click', async (e) => {

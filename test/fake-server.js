@@ -10,7 +10,7 @@ function createFakeServer() {
     down: false,
     users: [
       { id: 1, full_name: 'Admin User', email: 'admin@x.com', password: 'secret', pin: '1111', role: 'Admin', designation: 'Admin', short: 'AD', outlet_id: 1 },
-      { id: 5, full_name: 'Cashier Jane', email: 'jane@x.com', password: 'pw1', pin: '2222', role: 'User', designation: 'Cashier', short: 'CJ', outlet_id: 1, deny: ['pos_2', 'pos_4'] },
+      { id: 5, full_name: 'Cashier Jane', email: 'jane@x.com', password: 'pw1', pin: '2222', role: 'User', designation: 'Cashier', short: 'CJ', outlet_id: 1, deny: ['pos_2', 'pos_4'], menu: ['view-185', 'view-197', 'pos_1-73'] },
       { id: 7, full_name: 'Waiter Tom', email: 'tom@x.com', password: 'pw7', pin: '3333', role: 'User', designation: 'Waiter', short: 'WT', outlet_id: 1, deny: [] },
     ],
     registerOpen: { 1: true, 5: false, 7: true },
@@ -51,6 +51,7 @@ function createFakeServer() {
       <ul class="dineIn-table-list-of-item"><li><div class="set_design ir_display_none"><div class="div_rectangular img_bg_4 area_all_table area_table_1" style="position: absolute; top: 30px; left: 40px;"><div class="div_box"><h5 class="trigger_to_select_other get_table_details" data-id="101" data-hidden_table_capacity="4" data-booked_id="" data-order_number="" data-merge_id="" data-name="T1">T1</h5></div></div><div class="div_rectangular img_bg_2 area_all_table area_table_1" style="position: absolute; top: 30px; left: 260px; transform: rotate(90deg);"><div class="div_box"><h5 class="trigger_to_select_other get_table_details" data-id="102" data-hidden_table_capacity="2" data-booked_id="" data-order_number="" data-merge_id="" data-name="T2" onclick="alert(1)">T2</h5></div></div><script>alert(2)</script></div><a class="get_area_table" data-floor_bg_color=""  data-ordered_border_color="#c0392b"  data-ordered_bg_color="#ffd9d6"  data-ordered_text_color="#8b0000" data-id="1" href="javascript:void(0)">Main Hall</a></li><li><div class="set_design ir_display_none"></div><a class="get_area_table" data-floor_bg_color=""  data-ordered_border_color=""  data-ordered_bg_color=""  data-ordered_text_color="" data-id="2" href="javascript:void(0)">Terrace</a></li></ul>
       <div class="all-dineIn-table bg-white pos_ml_10 table_bg table_bg_1"></div>
       <input type="hidden" id="is_offline_system" value="">
+      ${u.menu ? `<script>window.menu_objects = [${u.menu.map((m) => "'" + m + "'").join(',')}];</script>` : ''}
       ${u.role === 'Admin' ? '' : Array.from({ length: 25 }, (_, i) => `<input type="hidden" id="pos_${i + 1}" value="${(u.deny || []).includes('pos_' + (i + 1)) ? 0 : 1}">`).join('')}
       <input type="hidden" id="ordered_bg_color_hidden" value=""><input type="hidden" id="ordered_border_color_hidden" value=""><input type="hidden" id="ordered_text_color_hidden" value="">
       <script>
@@ -130,6 +131,30 @@ function createFakeServer() {
     if (/^Sale\/POS\/\d+\/\d+/.test(p)) {
       if (!S.registerOpen[user.id]) return redirect(res, base + 'Register/openRegister');
       res.writeHead(200, { 'Content-Type': 'text/html' }); return res.end(posPage(user));
+    }
+    if (p.startsWith('Report/')) {
+      // the website's report pages: role permission check, then a server-filled table (iRestora Report.php)
+      const ids = { zReport: 314, foodMenuSales: 163, detailedSaleReport: 167, saleReportByDate: 165, customerDueReport: 185, foodMenuSaleByCategories: 197 };
+      const m = p.split('/')[1];
+      if (!ids[m]) return redirect(res, base + 'Authentication/userProfile');
+      if (user.role !== 'Admin' && !(user.menu || []).includes('view-' + ids[m])) return redirect(res, base + 'Authentication/userProfile');
+      S.reportPosts = (S.reportPosts || []).concat([{ m, form, user: user.id }]);
+      const from = form.startDate || (form.from_datetime || '').slice(0, 10); const to = form.endDate || (form.to_datetime || '').slice(0, 10);
+      const sales = [...S.sales.values()].filter((v) => (!from || String(v.order.date_time).slice(0, 10) >= from) && (!to || String(v.order.date_time).slice(0, 10) <= to) && (!Number(form.user_id) || Number(v.user_id) === Number(form.user_id)));
+      const side = '<ul class="sidebar"><li data-access="view-163"><a href="Report/foodMenuSales">Food sales</a></li></ul>';
+      let table = '';
+      if (m === 'foodMenuSales') {
+        const q = new Map();
+        for (const v of sales) for (const it of v.order.items) q.set(it.food_menu_id, (q.get(it.food_menu_id) || 0) + Number(it.qty));
+        const rows = [...q.entries()].sort((a, b) => (form.top_less === 'ASC' ? a[1] - b[1] : b[1] - a[1])).map(([id, n], i) => { const it = S.items.find((x) => String(x.item_id) === String(id)) || {}; return `<tr><td>${i + 1}</td><td>${it.item_code || ''}</td><td>${(it.item_name || '').replace("'", '&#39;')}(${it.item_code || ''})</td><td>${it.category_name || ''}</td><td>${n}</td></tr>`; }).join('');
+        table = `<table id="datatable" class="table"><thead><tr><th>SN</th><th>Code</th><th>Food Menu(Code)</th><th>Category</th><th>Quantity</th></tr></thead><tbody>${rows}</tbody></table>`;
+      } else if (m === 'zReport') {
+        const tot = sales.reduce((a, v) => a + Number(v.order.total_payable), 0);
+        table = `<table id="datatable" class="table"><thead><tr><th colspan="2">Z Report</th></tr><tr><th colspan="2">Rojey Main</th></tr></thead><tbody><tr><td>Total Sales</td><td>${tot.toFixed(2)}</td></tr><tr><td>Cash</td><td>${tot.toFixed(2)}</td></tr></tbody></table>`;
+      } else {
+        table = `<table id="datatable" class="table"><thead><tr><th>SN</th><th>Sale No</th><th>Total</th><th>Action</th></tr></thead><tbody>${sales.map((v, i) => `<tr><td>${i + 1}</td><td>${v.order.sale_no}</td><td>${Number(v.order.total_payable).toFixed(2)}</td><td><a>View</a></td></tr>`).join('')}</tbody></table>`;
+      }
+      res.writeHead(200, { 'Content-Type': 'text/html' }); return res.end(`<html><body>${side}<form action="${base}Report/${m}" method="post"><input name="startDate"></form>${table}<script>var x = '<table><tr><td>no</td></tr></table>';</script></body></html>`);
     }
     if (p.startsWith('Sale/') && !S.registerOpen[user.id]) return redirect(res, base + 'Register/openRegister');
     if (p === 'Sale/push_online') {

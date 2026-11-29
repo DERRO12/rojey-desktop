@@ -1,4 +1,4 @@
-# Rojey POS 2.7: how to use
+# Rojey POS 2.7.1: how to use
 
 Rojey POS 2.5 is a till program for Windows. It has its own database, so it keeps working when there is no internet. It sends everything to your website (pos.rojeycreamery.com) by itself when the internet is back. Nothing on the website needs to change.
 
@@ -96,6 +96,25 @@ The rows written are the same ones the website writes for a sale (sale, items wi
 
 **Reports from the backup:** on the **Sales** screen choose **Show: Backup server**, then the **Report**: *Sales list*, *Summary* (totals, payment methods, order types), *By person*, or *Items sold*. Filter by person, order type, and date and time to the minute.
 
+## Reports (2.7.1)
+
+Press the chart button at the top of the POS. You get the website's reports inside the till: Z report, register, daily and monthly sales, detailed sales, food sales, food sales by category, modifiers, sales by cashier and by waiter, payment methods, order types, sales by hour, VAT, tips, service and delivery charges, customers, customer due, discounts, expenses, purchases and wastes. Filter by date and 24-hour time, cashier, waiter, order type and payment method, as on the website. Today, Yesterday and This month fill in the dates. Print prints the report. The screen refreshes every 20 seconds.
+
+"Read from" picks where the numbers come from:
+- **Backup server (all tills)**: the copy on your VPS. Fast, and works when the website is slow or down. If it does not answer, the till reads the same report from the website, then from this computer, and says so.
+- **Website (online)**: the website's own report page, read with the signed-in person's website sign-in. Shows the web POS sales too, exactly as the website shows them.
+- **This computer**: only this till's sales (kept for the days set in Settings).
+
+The backup database is used only for report data. Menu, users, permissions, orders and syncing still come from the website, as before.
+
+**Who sees what.** It follows each person's role on the website (Settings > Role there). Admins see every report for everyone. Anyone else sees the reports their role has on the website, for the whole shop, as on the website. A report the role does not have still shows that person their own sales (what they invoiced), if it is a sales report. Waiters see no reports unless their role has them.
+
+**My permissions.** The shield button at the top of the POS shows the signed-in person every till action and report, Allowed or Not allowed, why, and when it was last checked with the website.
+
+**Real-time.** A change to a role on the website reaches the till within about 30 seconds without signing out: buttons, the Reports list and the My permissions panel change on their own, and "Permissions updated from the website" shows.
+
+**Orders in real time.** Running orders go to the website and the backup as soon as they are placed, changed, printed (KOT/bill), cancelled or paid, not only when paid.
+
 ## Sales of all tills (admin)
 
 The **Sales** screen opens on **All tills (website)**: every sale from every till and the website, with who sold it. Filter by **person**, and by **date and time to the minute** (24-hour). It refreshes by itself every 15 seconds. Sales on this till that have not reached the website yet show as *This till, waiting to upload*. Choose **This computer** to see only this till's sales (also offline).
@@ -173,7 +192,7 @@ Running orders on the left are listed **newest first**. Each one shows its order
 
 ## Permissions (same as the website)
 
-Changes an admin makes to a role on the website reach the till within about 2 minutes, without signing out or reinstalling.
+Changes an admin makes to a role on the website reach the till within about 30 seconds, without signing out or reinstalling.
 
 Each person gets the POS permissions of their role on the website. The website's role names for them are:
 

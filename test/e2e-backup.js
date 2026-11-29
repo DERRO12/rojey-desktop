@@ -65,6 +65,8 @@ module.exports = async function backupTests({ page, A, call, check, waitFor, onP
   const bk3 = await call(page, 'pos:save', { action: 'pay', orderType: 2, lines: [{ food_menu_id: 11, qty: 1 }] });
   check('backup down: the website still gets the sale at once', await waitFor(() => A.S.sales.has(bk3.saleNo), 10000));
   check('the till shows sales waiting for the backup', await waitFor(async () => { const b = (await call(page, 'status')).backup; return b && b.on && b.pending >= 1 && b.ok === false; }, 15000), (await call(page, 'status')).backup);
+  const fb = await call(page, 'reports:run', 'food', {}, 'backup');
+  check('backup down: reports fall back to the website', fb.ok && fb.source === 'web' && /backup server did not answer/i.test(fb.note), fb);
   cut = false;
   check('backup back: the waiting sale goes up by itself', await waitFor(async () => (await saleNos()).includes(bk3.saleNo), 30000));
   check('nothing waits for the backup', await waitFor(async () => (await call(page, 'status')).backup.pending === 0, 15000), (await call(page, 'status')).backup);
@@ -81,6 +83,57 @@ module.exports = async function backupTests({ page, A, call, check, waitFor, onP
   check('backup report by person filters by person', rpp.ok && rpp.totals.length === 1 && rpp.totals[0].name === 'Admin User', rpp);
   const ri = await call(page, 'reports:backup', 'items', { from: bk1.sale.date_time, to: bk1.sale.date_time });
   check('items sold, filtered to the minute', ri.ok && ri.rows.some((r) => r.menu_name === 'Mojito Large'), ri);
+
+  // 2.7.1: running orders reach the backup at once, every change too, and a cancel takes them off
+  const kitchenRow = async (no) => (await q(`SELECT * FROM ${dbName}.tbl_kitchen_sales WHERE sale_no=? ORDER BY id DESC LIMIT 1`, [no]))[0];
+  const run1 = await call(page, 'pos:save', { action: 'kot', orderType: 2, waiterId: 8, waiterName: 'Waiter Ann', lines: [{ food_menu_id: 10, qty: 1 }] });
+  check('a new running order (KOT) is on the backup within seconds', await waitFor(async () => { const k = await kitchenRow(run1.saleNo); return k && k.del_status === 'Live' && Number(k.order_status) === 1; }, 10000));
+  const run1s = await call(page, 'pos:get', run1.saleId);
+  await call(page, 'pos:save', { action: 'kot', saleId: run1.saleId, orderType: 2, waiterId: 8, waiterName: 'Waiter Ann', lines: [...run1s.lines.map((l) => ({ id: l.id, food_menu_id: l.food_menu_id, qty: l.qty, kot_qty: l.kot_qty })), { food_menu_id: 30, qty: 2 }] });
+  check('a change to the order reaches the backup too', await waitFor(async () => { const k = await kitchenRow(run1.saleNo); if (!k) return false; const d = await q(`SELECT COUNT(*) n FROM ${dbName}.tbl_kitchen_sales_details WHERE sales_id=?`, [k.id]); return Number(d[0].n) === 2 && k.modified === 'Yes'; }, 10000));
+  await call(page, 'pos:cancel', run1.saleId);
+  check('a cancelled order is taken off the backup', await waitFor(async () => (await kitchenRow(run1.saleNo)).del_status === 'Deleted', 10000));
+  const run2 = await call(page, 'pos:save', { action: 'kot', orderType: 2, waiterId: 8, waiterName: 'Waiter Ann', lines: [{ food_menu_id: 11, qty: 2 }] });
+  await waitFor(async () => !!(await kitchenRow(run2.saleNo)), 10000);
+  const run2s = await call(page, 'pos:get', run2.saleId);
+  const paid2 = await call(page, 'pos:save', { action: 'pay', saleId: run2.saleId, orderType: 2, waiterId: 8, waiterName: 'Waiter Ann', lines: run2s.lines.map((l) => ({ id: l.id, food_menu_id: l.food_menu_id, qty: l.qty, kot_qty: l.kot_qty })) });
+  check('paying a running order makes it a sale on the backup and closes the running order', paid2.ok && await waitFor(async () => (await saleNos()).includes(run2.saleNo) && Number((await kitchenRow(run2.saleNo)).is_invoice) === 1, 10000));
+
+  // 2.7.1: every website report, inside the app
+  const list = await call(page, 'reports:list');
+  check('admin sees the full list of reports', list.admin && list.reports.length >= 20 && list.backup, list.reports && list.reports.length);
+  const all = {};
+  for (const r of list.reports) all[r.id] = await call(page, 'reports:run', r.id, {}, 'backup');
+  const bad = Object.entries(all).filter(([, r]) => !r || r.ok === false).map(([k, r]) => k + ': ' + (r && r.error));
+  check('every report runs on the backup server', bad.length === 0, bad);
+  const wfa = await call(page, 'reports:run', 'food', {}, 'web');
+  const wfaT = wfa.tables && wfa.tables[0];
+  check('admin: food sales read from the website (its own table, numbers to the right)', wfa.ok && wfaT && wfaT.columns.some((c) => c.label === 'Quantity' && c.right) && wfaT.rows.length >= 3 && wfa.tables.length === 1, wfa);
+  const wda = await call(page, 'reports:run', 'detailed', {}, 'web');
+  check('admin: website detailed report without the Action buttons column', wda.ok && !wda.tables[0].columns.some((c) => /action/i.test(c.label)) && wda.tables[0].rows.length >= 1, wda);
+  const wl = await call(page, 'reports:list');
+  check('the report list says which reports the website has', wl.web && wl.reports.find((r) => r.id === 'z').onWeb && !wl.reports.find((r) => r.id === 'hourly').onWeb);
+  const sum = (t, k) => t.rows.reduce((a, r) => a + (Number(r[k]) || 0), 0);
+  const bsum2 = (await q(`SELECT COUNT(*) n, SUM(total_payable) t FROM ${dbName}.tbl_sales WHERE order_status=3 AND del_status='Live'`))[0];
+  check('Z report total matches the backup database', Math.abs(all.z.cards.find((c) => c.label === 'Total').value - Number(bsum2.t)) < 1, all.z.cards);
+  check('Z report lists food sales with full names', all.z.tables.find((t) => t.title === 'Food sales').rows.some((r) => r.name === 'Mojito Large'));
+  check('sales by cashier adds up to the total', Math.abs(sum(all.cashier.tables[0], 'total') - Number(bsum2.t)) < 1 && all.cashier.tables[0].rows.some((r) => r.name === 'Admin User'), all.cashier.tables[0].rows);
+  check('food sales by category', all.foodcat.tables[0].rows.some((r) => r.name === 'Food') && all.foodcat.tables[0].rows.some((r) => r.name === 'Drinks'), all.foodcat.tables[0].rows);
+  check('register report reads the registers', all.register.tables[0].rows.length === 1 && all.register.tables[0].rows[0].cashier === 'Admin User' && all.register.tables[0].rows[0].n > 0, all.register.tables[0].rows);
+  check('expense report reads the website expenses', all.expenses.tables[0].rows.some((r) => Number(r.amount) === 2500), all.expenses);
+  check('detailed sale report: one row per sale', all.detailed.tables[0].rows.length === Number(bsum2.n));
+  const local = {};
+  for (const r of list.reports.filter((x) => !x.backupOnly)) local[r.id] = await call(page, 'reports:run', r.id, {}, 'local');
+  const badL = Object.entries(local).filter(([, r]) => !r || r.ok === false).map(([k, r]) => k + ': ' + (r && r.error));
+  check('every report also runs on this computer (no backup, no internet)', badL.length === 0, badL);
+  check('this computer and the backup agree on the total', Math.abs(local.z.cards.find((c) => c.label === 'Total').value - all.z.cards.find((c) => c.label === 'Total').value) < 1, [local.z.cards, all.z.cards]);
+  const onlyBk1 = await call(page, 'reports:run', 'detailed', { from: bk1.sale.date_time, to: bk1.sale.date_time, userId: bk1.sale.user_id }, 'backup');
+  check('report filters by person and time to the minute', onlyBk1.ok && onlyBk1.tables[0].rows.some((r) => r.sale_no === bk1.saleNo) && onlyBk1.tables[0].rows.every((r) => r.cashier === bk1.sale.user_name), onlyBk1.tables && onlyBk1.tables[0].rows.length);
+  await call(page, 'nav', 'reports'); await onPage(page, 'reports.html');
+  check('the Reports screen opens on the Z report', await waitFor(async () => /Z report/.test(await page.textContent('#title')) && /Food sales/.test(await page.textContent('#out')), 10000));
+  await page.click('#list [data-k="cashier"]');
+  check('and shows sales by cashier', await waitFor(async () => /Admin User/.test(await page.textContent('#out')), 10000));
+  await page.screenshot({ path: path.join(process.env.SHOTS || __dirname, 'reports-cashier.png') }).catch(() => {});
 
   await call(page, 'nav', 'sales'); await onPage(page, 'sales.html');
   await page.selectOption('#src', 'backup');

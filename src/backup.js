@@ -248,6 +248,54 @@ class Backup {
     }
   }
 
+  // A running order (placed, changed, KOT or bill printed, not paid yet): kept in tbl_kitchen_sales like the
+  // website's own POS keeps it, so the backup shows every order the moment it changes.
+  async pushRunning(orderJson, meta) {
+    const o = typeof orderJson === 'string' ? JSON.parse(orderJson) : orderJson;
+    const conn = await this.db();
+    if (!(await this.columns(conn, 'tbl_kitchen_sales'))) return { ok: true, skipped: true };
+    await conn.beginTransaction();
+    try {
+      const ex = await this.one(conn, 'tbl_kitchen_sales', "SELECT id FROM tbl_kitchen_sales WHERE sale_no=? AND del_status='Live'" + (meta.outlet_id ? ' AND (outlet_id=? OR outlet_id IS NULL)' : '') + ' ORDER BY id DESC LIMIT 1', [o.sale_no, ...(meta.outlet_id ? [meta.outlet_id] : [])]);
+      const data = {
+        customer_id: t(o.customer_id), sale_no: o.sale_no, total_items: t(o.total_items_in_cart), sub_total: t(o.sub_total), paid_amount: 0, due_amount: 0, vat: t(o.total_vat),
+        total_payable: t(o.total_payable), total_item_discount_amount: t(o.total_item_discount_amount), sub_total_with_discount: t(o.sub_total_with_discount),
+        sub_total_discount_amount: t(o.sub_total_discount_amount), total_discount_amount: t(o.total_discount_amount), charge_type: t(o.charge_type), delivery_charge: t(o.delivery_charge),
+        tips_amount: t(o.tips_amount), sub_total_discount_value: t(o.sub_total_discount_value), sub_total_discount_type: t(o.sub_total_discount_type), sale_date: t(o.sale_date) || dt(o.date_time).slice(0, 10),
+        date_time: dt(o.date_time), order_time: dt(o.date_time).slice(11), user_id: meta.user_id, waiter_id: t(o.waiter_id) || 0, outlet_id: meta.outlet_id, company_id: meta.company_id,
+        order_status: 1, order_type: t(o.order_type), del_status: 'Live', counter_id: t(o.counter_id || meta.counter_id) || 0, sale_vat_objects: JSON.stringify(o.sale_vat_objects || []),
+        random_code: t(o.random_code), orders_table_text: o.orders_table_text || '', self_order_content: JSON.stringify(o), token_number: t(o.token_number), table_id: t(o.table_id) || null, is_invoice: 0,
+      };
+      let id;
+      if (ex) { id = ex.id; await this.update(conn, 'tbl_kitchen_sales', { ...data, modified: 'Yes' }, 'id=?', [id]); }
+      else id = await this.insert(conn, 'tbl_kitchen_sales', data);
+      await this.del(conn, 'tbl_kitchen_sales_details', 'sales_id=?', [id]);
+      await this.del(conn, 'tbl_kitchen_sales_details_modifiers', 'sales_id=?', [id]);
+      for (const it of o.items || []) {
+        const did = await this.insert(conn, 'tbl_kitchen_sales_details', {
+          food_menu_id: it.food_menu_id, menu_name: it.menu_name, qty: it.qty, tmp_qty: it.qty, menu_price_without_discount: it.menu_price_without_discount, menu_price_with_discount: it.menu_price_with_discount,
+          menu_unit_price: it.menu_unit_price, menu_taxes: JSON.stringify(it.item_vat == null ? [] : it.item_vat), menu_discount_value: it.menu_discount_value, discount_type: it.discount_type,
+          menu_note: it.item_note || '', discount_amount: it.item_discount_amount, item_type: it.item_type || '', cooking_status: '', previous_id: 0, sales_id: id, user_id: meta.user_id,
+          outlet_id: meta.outlet_id, del_status: 'Live', is_free_item: it.is_free || 0, kitchen_id: it.kitchen_id || null,
+        });
+        const ids = t(it.modifiers_id) ? t(it.modifiers_id).split(',') : []; const pr = t(it.modifiers_price).split(',');
+        for (let i = 0; i < ids.length; i++) await this.insert(conn, 'tbl_kitchen_sales_details_modifiers', { modifier_id: ids[i], modifier_price: pr[i] || 0, food_menu_id: it.food_menu_id, sales_id: id, sales_details_id: did, user_id: meta.user_id, outlet_id: meta.outlet_id, customer_id: o.customer_id });
+      }
+      await conn.commit();
+      return { ok: true, id };
+    } catch (e) { await conn.rollback().catch(() => {}); throw e; }
+  }
+
+  // a running order cancelled (or fully split) on the till
+  async cancelRunning(saleNo, meta) {
+    const conn = await this.db();
+    if (!(await this.columns(conn, 'tbl_kitchen_sales'))) return { ok: true, skipped: true };
+    await this.update(conn, 'tbl_kitchen_sales', { del_status: 'Deleted' }, "sale_no=? AND del_status='Live' AND order_status=1" + (meta.outlet_id ? ' AND (outlet_id=? OR outlet_id IS NULL)' : ''), [saleNo, ...(meta.outlet_id ? [meta.outlet_id] : [])]);
+    return { ok: true };
+  }
+
+  async has(table) { const conn = await this.db(); return !!(await this.columns(conn, table)); }
+
   // ------------------------------------------------------------------ reports (read only)
   async query(table, sql, args) {
     const conn = await this.db();

@@ -222,6 +222,20 @@ class Server {
   }
 
   // the website's sales list (every till), with its own filters: user_id, from_datetime, to_datetime
+  // a website report page (Report/<method>), posted like the report's own form; the website checks the role itself
+  async reportPage(key, method, form) {
+    const r = await request(jar(key), this.url('Report/' + method), { method: 'POST', form, timeout: 60000 });
+    if (r.location) {
+      if (/userProfile/i.test(r.location)) return { state: 'denied' };
+      if (/Outlet\/outlets/i.test(r.location)) return { state: 'outlet' };
+      if (/Authentication/i.test(r.location) || /\/$/.test(new URL(r.location, this.getBase()).pathname) ) return { state: 'login' };
+      return { state: 'error', text: 'redirect ' + r.location };
+    }
+    if (isLoginPage({ body: r.body })) return { state: 'login' };
+    if (r.status !== 200) return { state: 'error', text: 'HTTP ' + r.status };
+    return { state: 'ok', html: String(r.body) };
+  }
+
   async salesList(key, f) {
     return this.postJson(key, 'Sale/getAjaxData', { draw: '1', start: '0', length: String(f.length || 1000), user_id: String(f.user_id || ''), from_datetime: f.from_datetime || '', to_datetime: f.to_datetime || '', 'search[value]': '' }, 30000);
   }

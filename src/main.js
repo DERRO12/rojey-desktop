@@ -15,6 +15,8 @@ const { parsePosPage, mergeBootstrap, applyPull } = require('./pull');
 const { buildOrderJson, parseServerOrder } = require('./order');
 const { Updater } = require('./updater');
 const { Backup, isNetworkError } = require('./backup');
+const reports = require('./reports');
+const webreports = require('./webreports');
 let backup = null;
 let updater = null;
 const { Printer } = require('./print');
@@ -194,6 +196,8 @@ async function pullWith(accountId) {
       db.set('last_pull', Date.now());          // nothing changed on the website
       return { ok: true, user: parsed.user, outlet: parsed.outlet, unchanged: true };
     }
+    const permSig = () => (current ? JSON.stringify([perms(), allowedReports().map((r) => r.id + ':' + r.scope)]) : '');
+    const before = permSig();
     applyPull(db, parsed);
     db.set('last_pull_hash:' + (parsed.user && parsed.user.id), hash);
     // the website's tax switch: when an admin changes it there, this till follows
@@ -202,10 +206,9 @@ async function pullWith(accountId) {
     if (lastWebTax !== null && lastWebTax !== webTax) { store.saveConfig({ taxesOn: webTax === 'Yes' }); log('taxes turned ' + (webTax === 'Yes' ? 'on' : 'off') + ' on the website'); }
     db.set('web_collect_tax', webTax);
     if (current && parsed.user && Number(parsed.user.id) === Number(current.userId)) {
-      const before = JSON.stringify(perms());
       current.role = parsed.user.role || current.role; current.designation = parsed.user.designation || current.designation;
       current.isAdmin = isAdminUser(current);
-      if (JSON.stringify(perms()) !== before) log('role permissions changed on the website for ' + current.name);
+      if (permSig() !== before) { log('role permissions changed on the website for ' + current.name); send('perms-changed', publicUser()); }
     }
     autoMapPrinters();
     cacheImages().catch((e) => log('images: ' + e.message));
@@ -221,7 +224,7 @@ async function pullWith(accountId) {
 // The website keeps a person's permissions in their website session from the moment they sign in there.
 // So the till signs in again on the website every few minutes: a change an admin makes to a role reaches
 // the till without anyone signing out.
-const PERM_REFRESH_MS = Number(process.env.ROJEY_PERM_MS) || 2 * 60 * 1000;
+const PERM_REFRESH_MS = Number(process.env.ROJEY_PERM_MS) || 25 * 1000;
 let lastPermRefresh = 0;
 async function backgroundPull() {
   if (!current || !online) return;
@@ -317,9 +320,30 @@ function perms() {
     addCustomer: can('pos_8'), editCustomer: can('pos_9'),
     discount: can('pos_4'), charge: can('pos_5') && !w, tips: can('pos_6') && !w, removeSent: can('pos_7'),
     kot: can('pos_10') && !w, invoice: can('pos_11') && !w, bill: can('pos_12') && !w, printInvoice: can('pos_13') && !w, lastInvoice: can('pos_13') && !w,
-    orderType: !w, chooseWaiter: !w, waiter: w, admin: !!current.isAdmin,
+    orderType: !w, chooseWaiter: !w, waiter: w, admin: !!current.isAdmin, reports: allowedReports().length > 0,
   };
 }
+// "My permissions": every action and report, allowed or not, and where the rule comes from
+const POS_LABELS = [['pos_1', 'placeOrder', 'Place order'], ['pos_3', 'modifyOrder', 'Modify order'], ['pos_2', 'cancelOrder', 'Cancel order'],
+  ['pos_4', 'discount', 'Discount'], ['pos_5', 'charge', 'Service / delivery charge'], ['pos_6', 'tips', 'Tips'], ['pos_7', 'removeSent', 'Remove items already sent to the kitchen'],
+  ['pos_8', 'addCustomer', 'Add customer'], ['pos_9', 'editCustomer', 'Edit customer'], ['pos_10', 'kot', 'KOT'], ['pos_11', 'invoice', 'Create invoice'],
+  ['pos_12', 'bill', 'Print bill'], ['pos_13', 'lastInvoice', 'Print last invoice'], ['pos_25', 'directInvoice', 'Direct invoice']];
+function myPermissions() {
+  const P = perms(); const a = accessOf(current.userId) || {}; const admin = /^admin$/i.test(String(current.role || ''));
+  const w = isWaiter(); const wa = webAccessOf(current.userId);
+  const from = (key) => admin ? 'Admin (everything)' : (a[key] === undefined ? 'Not sent by the website (allowed)' : 'Website role');
+  const pos = POS_LABELS.map(([key, flag, label]) => {
+    const web = admin || a[key] === undefined || !!a[key];
+    return { label, allowed: !!P[flag], from: web && !P[flag] && w ? 'Waiter rule (waiters never take payment, print or cancel)' : from(key) };
+  });
+  const reps = reports.LIST.map((r) => {
+    const sc = reportScope(r);
+    return { label: r.name, allowed: !!sc, scope: sc,
+      from: current.isAdmin ? 'Admin (everything)' : sc === 'all' ? 'Website role' : sc === 'mine' ? (wa ? 'Only your own sales (your role does not have this report on the website)' : 'Only your own sales') : (w ? 'Waiters do not see reports' : wa ? 'Website role' : 'Admins only') };
+  });
+  return { ok: true, name: current.name, role: current.role, designation: current.designation, admin: !!current.isAdmin, pos, reports: reps, refreshedAt: lastPermRefresh || null, webSent: !!wa };
+}
+
 function need(flag, what) { if (!perms()[flag]) throw new Error('You are not allowed to ' + what + '. Ask an admin to give your role this permission on the website.'); }
 
 // ---------------------------------------------------------------------------------------------
@@ -482,7 +506,10 @@ function saveOrder(input) {
 const RUNNING_PULL_MS = Number(process.env.ROJEY_RUNNING_MS) || 2500;
 const MASTER_PULL_MS = Number(process.env.ROJEY_MASTER_MS) || 30 * 1000;
 let kickTimer = null;
-function kick() { clearTimeout(kickTimer); kickTimer = setTimeout(() => syncOnce().catch((e) => log('sync error ' + e.message)), 100); }
+function kick() {
+  clearTimeout(kickTimer);
+  kickTimer = setTimeout(() => { syncOnce().catch((e) => log('sync error ' + e.message)); if (backup) backupOnce().catch((e) => log('backup error ' + e.message)); }, 100);
+}
 
 // strict: a sale must reach the website with its own person's sign-in (the website records the signed-in
 // person as the seller). It waits for that sign-in rather than using someone else's, unless that person's
@@ -793,6 +820,7 @@ function registerIpc() {
   h('nav', (where) => {
     if (where === 'setup') { if (store.cfg.baseUrl && db.hasMenu() && !(current && current.isAdmin)) throw new Error('Only an admin can open Settings'); win.loadFile(ui('setup.html')); }
     else if (where === 'sales') { needAdmin(); win.loadFile(ui('sales.html')); }
+    else if (where === 'reports') { needUser(); if (!allowedReports().length) throw new Error('Your role on the website does not allow any report'); win.loadFile(ui('reports.html')); }
     else goHome();
     return { ok: true };
   });
@@ -886,6 +914,14 @@ function registerIpc() {
     return { ok: true, cfg: publicBackupCfg() };
   });
   h('reports:backup', async (kind, f) => { needAdmin(); return backupReport(kind, f || {}); });
+  // website-style reports: admins see everything; anyone else only their own sales
+  h('reports:list', () => {
+    needUser();
+    const list = allowedReports(); const admin = !!current.isAdmin || list.some((r) => r.scope === 'all');
+    return { admin, isAdmin: !!current.isAdmin, me: { id: current.userId, name: current.name }, backup: !!(backup && backup.enabled()), reports: list.map((r) => ({ ...r, onWeb: !!webreports.WEB[r.id] })), web: !!store.cfg.baseUrl, people: admin ? db.all('tbl_users', '1=1', 'full_name').map((u) => ({ id: u.id, name: u.full_name, waiter: String(u.designation || '').toLowerCase() === 'waiter' })) : [], methods: db.all('tbl_payment_methods').map((m) => ({ id: m.id, name: m.name })), settings: posSettings() };
+  });
+  h('reports:run', async (kind, f, source) => runReport(kind, f || {}, source));
+  h('perms:mine', () => { needUser(); return myPermissions(); });
   h('data:refresh', async () => { needUser(); if (!online) throw new Error('No internet'); return pullWith(current.account); });
   h('status', () => statusPayload());
 
@@ -1069,8 +1105,11 @@ async function backupOnce(limit = 25) {
     for (const p of db.backupPending(limit)) {
       const sale = db.saleById(p.id);
       if (!sale) continue;
+      if (Number(sale.customer_id) < 0) continue;     // its new customer is not on the website yet
       try {
-        await backup.pushSale(buildOrderJson(sale, s), backupMeta(sale));
+        if (sale.sync_status === 'running') await backup.pushRunning(buildOrderJson(sale, s, { running: true }), backupMeta(sale));
+        else if (sale.sync_status === 'cancelled') await backup.cancelRunning(sale.sale_no, backupMeta(sale));
+        else await backup.pushSale(buildOrderJson(sale, s), backupMeta(sale));
         db.backupDone(sale.id, sale.updated_at); sent++;
         bstate.ok = true; bstate.lastError = ''; bstate.lastAt = Date.now();
       } catch (e) {
@@ -1102,6 +1141,78 @@ function mergeBackupCfg(input) {
     dbName: String(input.dbName || '').trim(), dbUser: String(input.dbUser || '').trim(), dbPassword: input.dbPassword ? String(input.dbPassword) : old.dbPassword || '',
   };
   return c;
+}
+
+// Which reports the signed-in person may open follows their role on the website (tbl_role_access, sent to the
+// till as menu_objects 'view-<report id>'): a report the role is allowed shows the whole shop, as on the website.
+// Without that permission a cashier still sees the sales they invoiced themselves; waiters see nothing.
+function webAccessOf(userId) {
+  const row = db.user(userId);
+  try { return row && row.web_access ? JSON.parse(row.web_access) : null; } catch { return null; }
+}
+function reportScope(def) {
+  if (!current || !def) return null;
+  if (current.isAdmin) return 'all';
+  const wa = webAccessOf(current.userId);
+  if (wa && def.web && wa.includes('view-' + def.web)) return 'all';
+  if (isWaiter()) return null;
+  return def.people ? 'mine' : null;
+}
+function allowedReports() { return reports.LIST.map((r) => ({ ...r, scope: reportScope(r) })).filter((r) => r.scope); }
+
+async function runReport(kind, f, source) {
+  needUser();
+  const def = reports.LIST.find((r) => r.id === kind);
+  if (!def) return { ok: false, error: 'Unknown report' };
+  const scope = reportScope(def);
+  if (!scope) return { ok: false, error: isWaiter() ? 'Waiters cannot open reports' : 'Your role on the website does not allow this report. Ask an admin to give your role this permission on the website.' };
+  f = { ...f, outletId: posSettings().outletId || null };
+  if (scope === 'mine') { f.userId = current.userId; f.waiterId = null; }     // only the sales they invoiced
+  if (source === 'web') return webReport(kind, f);
+  const useBackup = source !== 'local' && backup && backup.enabled();
+  try {
+    let r;
+    if (useBackup) {
+      r = await reports.run(kind, f, { dialect: 'mysql', q: (sql, args) => backup.query(null, sql, args), has: (t) => backup.has(t) });
+    } else {
+      r = await reports.run(kind, f, { dialect: 'sqlite', q: async (sql, args) => db.db.prepare(sql).all(...args), has: async (t) => !!db.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(t) });
+    }
+    const waiting = useBackup ? db.backupCount() : 0;
+    return { ...r, source: useBackup ? 'backup' : 'local', waiting, at: Date.now(),
+      note: [r.note, useBackup && waiting ? waiting + ' sale(s) on this till are still on their way to the backup.' : '', !useBackup ? 'From this computer only (its own sales, kept ' + store.cfg.keepSyncedDays + ' days).' : ''].filter(Boolean).join(' ') };
+  } catch (e) {
+    if (useBackup && isNetworkError(e)) {
+      backup.close();
+      // backup server not reachable: the website, then this computer
+      if (!f._fallback) {
+        const viaWeb = online && webreports.WEB[kind] ? await webReport(kind, f) : null;
+        if (viaWeb && viaWeb.ok) return { ...viaWeb, note: 'The backup server did not answer, so this is from the website. ' + (viaWeb.note || '') };
+        if (!def.backupOnly) { const loc = await runReport(kind, { ...f, _fallback: true }, 'local'); if (loc.ok) return { ...loc, note: 'The backup server did not answer, so this is from this computer only. ' + (loc.note || '') }; }
+      }
+    }
+    return { ok: false, error: (useBackup ? 'Backup server: ' : '') + e.message };
+  }
+}
+
+// the website's own report page, read with this person's website sign-in (the website applies its own permissions)
+async function webReport(kind, f) {
+  if (!online) return { ok: false, error: 'No internet: the website reports need the website. Read from the backup server or this computer.' };
+  const id = current.account; const acc = store.sec.accounts[id];
+  const keys = [server.loggedIn.get('perm_' + id) ? 'perm_' + id : null, id].filter(Boolean);
+  const fetchPage = async (method, form) => {
+    let r = { state: 'login' };
+    for (const key of keys) {
+      r = await server.reportPage(key, method, form);
+      if (r.state === 'login' && acc && acc.creds) { const l = await server.login(key, acc.creds).catch(() => ({ ok: false })); if (l.ok) r = await server.reportPage(key, method, form); }
+      if (r.state === 'outlet') { await server.posPage(key, { outletId: posSettings().outletId, counterId: store.cfg.counterId, autoRegister: false }).catch(() => {}); r = await server.reportPage(key, method, form); }
+      if (r.state === 'ok' || r.state === 'denied') break;
+    }
+    return r;
+  };
+  try {
+    const r = await webreports.run(kind, f, fetchPage);
+    return { ...r, source: 'web', at: Date.now() };
+  } catch (e) { return { ok: false, error: 'Website: ' + e.message }; }
 }
 
 // reports from the backup database, with the names this till knows
