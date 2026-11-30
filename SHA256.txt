@@ -1,0 +1,2 @@
+1acb25ce49bade3392d89382b3c42563b680915569514b9e7f916d714d5547af  RojeyPOS-Setup-2.7.3.exe
+384d17a3aebb9ba65ed4cd4e158043abb2da685a0e5d2a3842b4d6ee78bb8e0d  RojeyPOS-Portable-2.7.3.exe
