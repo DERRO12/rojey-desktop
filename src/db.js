@@ -360,7 +360,7 @@ class Db {
   }
 
   pendingSales(limit = 20) {
-    return this.db.prepare("SELECT id, sale_no, user_id, updated_at, sync_attempts FROM tbl_sales WHERE sync_status='pending' ORDER BY sync_attempts, created_at LIMIT ?").all(limit);
+    return this.db.prepare("SELECT id, sale_no, user_id, updated_at, sync_attempts FROM tbl_sales WHERE sync_status='pending' ORDER BY (sync_attempts >= 3), updated_at DESC LIMIT ?").all(limit);
   }
 
   markSynced(id, updatedAt, site, json, by) {
@@ -420,7 +420,7 @@ class Db {
     // paid sales, running orders (every change), and running orders cancelled after the backup had them
     return this.db.prepare(`SELECT id, sale_no, user_id, updated_at, backup_attempts FROM tbl_sales WHERE (backup_ver IS NULL OR backup_ver != updated_at)
       AND ((order_status=3 AND sync_status IN ('pending','synced')) OR (sync_status='running' AND (origin IS NULL OR origin != 'server' OR server_hash IS NULL)) OR (sync_status='cancelled' AND backup_ver IS NOT NULL))
-      ORDER BY backup_attempts, (sync_status='running') DESC, created_at LIMIT ?`).all(limit);
+      ORDER BY (backup_attempts >= 3), updated_at DESC LIMIT ?`).all(limit);   // the newest change first: an old backlog never holds up a new sale
   }
   backupCount() {
     return this.db.prepare(`SELECT COUNT(*) n FROM tbl_sales WHERE (backup_ver IS NULL OR backup_ver != updated_at)

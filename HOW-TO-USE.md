@@ -1,4 +1,4 @@
-# Rojey POS 2.7.3: how to use
+# Rojey POS 2.7.4: how to use
 
 Rojey POS 2.5 is a till program for Windows. It has its own database, so it keeps working when there is no internet. It sends everything to your website (pos.rojeycreamery.com) by itself when the internet is back. Nothing on the website needs to change.
 
@@ -84,9 +84,10 @@ A second copy of your website (for example **posbackup.gokatale.tech**) can get 
 
 Set it up once on each till: **Settings > 1. Website > Backup website address**. Type the link, press **Check**, then **Save**. Leave it empty to turn it off.
 
-- Every order change goes to both websites within seconds: new orders, changes, KOT and bill, cancelled orders, split bills, paid sales, and new or changed customers. Sales already on the till are sent there first.
+- Every order change goes to both websites at once (2.7.4: the newest change goes first, several are sent at the same time, and a change made while an upload is running is sent the moment it ends): new orders, changes, KOT and bill, cancelled orders, split bills, paid sales, and new or changed customers. Sales already on the till are sent there first.
 - Each website has its own queue. If the backup website is down, the main website keeps getting everything, and the backup catches up by itself when it is back. If the main website is down, the backup website keeps getting everything. Nothing is lost.
 - A new customer gets its own number on each website; the till sends each website its own number.
+- Only orders made on a Rojey POS till go to the backup website. Orders made in a web browser on the main website do not pass through a till, so the till cannot copy them.
 - Settings, menu, prices, tables, users and permissions still come from the main website only. Running orders from other tills come from the main website.
 - Settings shows whether the backup website is working and how many order changes are waiting for it. The green sync button sends to both.
 

@@ -487,7 +487,11 @@ const MASTER_PULL_MS = Number(process.env.ROJEY_MASTER_MS) || 30 * 1000;
 let kickTimer = null;
 function kick() {
   clearTimeout(kickTimer);
-  kickTimer = setTimeout(() => { syncOnce().catch((e) => log('sync error ' + e.message)); if (backup) backupOnce().catch((e) => log('backup error ' + e.message)); }, 100);
+  kickTimer = setTimeout(() => {
+    // a change while an upload run is busy: run again the moment it ends, not at the next tick
+    if (state.syncing) state.again = true; else syncOnce().catch((e) => log('sync error ' + e.message));
+    if (bstate.running) bstate.again = true; else backupOnce().catch((e) => log('backup error ' + e.message));
+  }, 50);
 }
 
 // strict: a sale must reach the website with its own person's sign-in (the website records the signed-in
@@ -571,6 +575,17 @@ async function syncOnce(limit = 25) {
       store.saveConfig({ reupload253: true });
       if (n) log('sending ' + n + ' recent sale(s) again so website reports show who invoiced them');
     }
+    // 1a) running orders (first: they are what the kitchen and the other tills wait for) -> shared with the website so the kitchen screen and other tills see them
+    for (const k of db.kitchenPending(limit)) {
+      if (!online || run !== syncRun) break;
+      const sale = db.saleById(k.id);
+      if (Number(sale.customer_id) < 0) continue;
+      const json = buildOrderJson(sale, s, { running: true });
+      const r = await withAccount(sale.user_id, (acc) => (k.kitchen_sync === 'cancel' ? server.kitchenCancel(acc, json) : k.kitchen_sync === 'delete' ? server.mergeDelete(acc, sale.sale_no) : server.kitchenPush(acc, json)))
+        .catch((e) => ({ state: 'error', text: e.message }));
+      if (r.state === 'ok') db.kitchenDone(sale.id, sale.updated_at, k.kitchen_sync);
+      else log('running order share failed ' + sale.sale_no + ': ' + r.text);
+    }
     // 1) paid orders -> Sale/push_online (same upload the web POS uses; the website updates by sale_no, so a repeat never doubles)
     for (const p of db.pendingSales(limit)) {
       if (!online || run !== syncRun) break;
@@ -604,24 +619,13 @@ async function syncOnce(limit = 25) {
       }).catch((e) => ({ state: 'error', text: e.message }));
       if (r.state === 'ok') { db.legacyDone(o.rid); db.log(o.sale_no, 'ok', 'from version 1'); } else db.legacyFailed(o.rid, r.text);
     }
-    // 3) running orders -> shared with the website so the kitchen screen and other tills see them
-    for (const k of db.kitchenPending(limit)) {
-      if (!online || run !== syncRun) break;
-      const sale = db.saleById(k.id);
-      if (Number(sale.customer_id) < 0) continue;
-      const json = buildOrderJson(sale, s, { running: true });
-      const r = await withAccount(sale.user_id, (acc) => (k.kitchen_sync === 'cancel' ? server.kitchenCancel(acc, json) : k.kitchen_sync === 'delete' ? server.mergeDelete(acc, sale.sale_no) : server.kitchenPush(acc, json)))
-        .catch((e) => ({ state: 'error', text: e.message }));
-      if (r.state === 'ok') db.kitchenDone(sale.id, sale.updated_at, k.kitchen_sync);
-      else log('running order share failed ' + sale.sale_no + ': ' + r.text);
-    }
     // 4) running orders from other tills: their own loop (runningLoop), so a long upload never delays them
     runningTick();
     // 5) keep the database small
     const removed = db.purgeSynced(store.cfg.keepSyncedDays, backup && backup.enabled());
     if (removed) log('removed ' + removed + ' uploaded orders older than ' + store.cfg.keepSyncedDays + ' days');
   } finally {
-    if (run === syncRun) { state.syncing = false; pushStatus(); }
+    if (run === syncRun) { state.syncing = false; pushStatus(); if (state.again) { state.again = false; setTimeout(() => syncOnce().catch((e) => log('sync error ' + e.message)), 0); } }
   }
 }
 
@@ -1070,13 +1074,16 @@ async function printerStatus() {
 // every order change too, through the same website calls the till uses for the main website, with the same
 // sign-ins. It has its own queue and retries, so a slow or missing backup never holds up the main website,
 // and the main website never holds up the backup. Settings, menu, users and permissions come from the main website.
+const BACKUP_PARALLEL = Number(process.env.ROJEY_BACKUP_PARALLEL) || 4;
 const bstate = { running: false, started: 0, ok: null, lastError: '', lastAt: 0, retryAt: 0 };
+const bLogins = new Map();     // one sign-in at a time per account, shared by the parallel senders
 async function bSession(acc) {
   const key = 'bk_' + acc.id;
   const fresh = bsite.loggedIn.get(key);
   if (fresh && Date.now() - fresh < 90 * 60 * 1000) return key;
   if (!acc.creds) return null;
-  const r = await bsite.login(key, acc.creds).catch(() => ({ ok: false }));
+  if (!bLogins.has(key)) bLogins.set(key, bsite.login(key, acc.creds).catch(() => ({ ok: false })).finally(() => setTimeout(() => bLogins.delete(key), 0)));
+  const r = await bLogins.get(key);
   return r.ok ? key : null;
 }
 // the seller's own sign-in first (the website records the signed-in person), then any other saved one
@@ -1128,12 +1135,14 @@ async function backupOnce(limit = 25) {
       if (id) db.backupCustomerDone(c.id, id);
       else { log('backup website: customer ' + c.name + ' failed: ' + (r.text || r.state)); if (net(r)) return sent; }
     }
-    for (const p of db.backupPending(limit)) {
+    // several at once (each order on its own), so a slow backup website still keeps up
+    const queue = db.backupPending(limit); let stop = false;
+    const one = async (p) => {
       const sale = db.saleById(p.id);
-      if (!sale) continue;
-      if (Number(sale.customer_id) < 0) continue;     // its new customer is not on the website yet
+      if (!sale) return;
+      if (Number(sale.customer_id) < 0) return;     // its new customer is not on the website yet
       const cust = Number(sale.customer_id) > 1 ? db.customer(Number(sale.customer_id)) : null;
-      if (cust && cust.bk_pending === 2) continue;   // nor on the backup website
+      if (cust && cust.bk_pending === 2) return;   // nor on the backup website
       let r;
       if (sale.sync_status === 'running') {
         const json = forBackup(buildOrderJson(sale, s, { running: true }));
@@ -1154,11 +1163,16 @@ async function backupOnce(limit = 25) {
         bstate.ok = true; bstate.lastError = ''; bstate.lastAt = Date.now();
       } else {
         db.backupFailed(sale.id, r.text); bstate.lastError = sale.sale_no + ': ' + r.text; log('backup website failed ' + bstate.lastError);
-        if (r.network && !(await bsite.ping(6000).catch(() => false))) { net({ network: true }); break; }
+        if (r.network && !(await bsite.ping(6000).catch(() => false))) { net({ network: true }); stop = true; }
       }
-    }
+        };
+    const workers = Array.from({ length: Math.min(BACKUP_PARALLEL, queue.length) }, async () => { while (queue.length && !stop) await one(queue.shift()); });
+    await Promise.all(workers);
     if (sent) { log('backup website: ' + sent + ' order change(s) sent'); pushStatus(); }
-  } finally { bstate.running = false; }
+  } finally {
+    bstate.running = false;
+    if (bstate.again && Date.now() >= bstate.retryAt) { bstate.again = false; setTimeout(() => backupOnce().catch((e) => log('backup error ' + e.message)), 0); }
+  }
   return sent;
 }
 async function backupAll() {
