@@ -19,6 +19,12 @@
     <div id="siteMsg" class="rj-hint"></div>
     <div id="pendingMsg" class="rj-hint"></div>
     <p class="rj-hint">If the address changes, type the new one here. Orders waiting on this computer are kept and upload to the new address. Menus, tables and users download from it the next time someone signs in with internet.</p>
+    <div class="rj-row">
+      <label class="rj-field" style="flex:1">Backup website address (optional) <input type="text" id="backupUrl" placeholder="posbackup.gokatale.tech"></label>
+      <button class="rj-btn rj-blue" id="checkBackup" type="button">Check</button>
+    </div>
+    <div id="backupMsg" class="rj-hint"></div>
+    <p class="rj-hint">A second copy of the same website. Every order change (new, changed, KOT, bill, cancelled, split, paid) and new customers go to both websites, with the same sign-ins. Each has its own queue: if one is down the other keeps going, and nothing is lost. Settings, menu, users and permissions still come from the main website. Leave it empty to turn it off.</p>
   </div>
 
   <div class="rj-card rj-section">
@@ -67,27 +73,6 @@
     <label class="rj-field"><input type="checkbox" id="startFullscreen" style="display:inline;width:auto"> Start in full screen</label>
     <p class="rj-hint">Orders that are still waiting to upload are never deleted. Only orders the website has confirmed are removed after the days above.</p>
     <p><a href="#" id="logs">Open the data folder (database and log)</a></p>
-  </div>
-  <div class="rj-card rj-section" id="backupSec" style="display:none">
-    <h3>6. Backup server</h3>
-    <p class="rj-hint">Every paid sale also goes into a backup database (for example on your VPS), written the same way the website writes it. The website still gets every order exactly as before. Each has its own queue: if one is down, the other keeps going, and nothing is ever lost. Use the tunnel user and the database user made for this, never the server's administrator password.</p>
-    <label class="rj-field"><input type="checkbox" id="bkOn" style="display:inline;width:auto"> Send every sale to the backup server too</label>
-    <div class="rj-row">
-      <label class="rj-field">SSH address (server) <input type="text" id="bkSshHost" placeholder="93.127.133.65" style="width:180px"></label>
-      <label class="rj-field">SSH port <input type="number" id="bkSshPort" placeholder="22" style="width:90px"></label>
-      <label class="rj-field">Tunnel user <input type="text" id="bkSshUser" placeholder="rojeyapp" style="width:140px" autocomplete="off"></label>
-      <label class="rj-field">Tunnel password <input type="password" id="bkSshPass" style="width:160px" autocomplete="new-password"></label>
-    </div>
-    <div class="rj-row">
-      <label class="rj-field">Database address (on the server) <input type="text" id="bkDbHost" placeholder="127.0.0.1" style="width:140px"></label>
-      <label class="rj-field">Database port <input type="number" id="bkDbPort" placeholder="3306" style="width:90px"></label>
-      <label class="rj-field">Database name <input type="text" id="bkDbName" placeholder="arua" style="width:140px"></label>
-      <label class="rj-field">Database user <input type="text" id="bkDbUser" placeholder="rojey_backup" style="width:140px" autocomplete="off"></label>
-      <label class="rj-field">Database password <input type="password" id="bkDbPass" style="width:160px" autocomplete="new-password"></label>
-    </div>
-    <p class="rj-hint">Leave the SSH address empty only if the database is reachable directly (same network). Passwords are kept encrypted on this computer; leave a password box empty to keep the saved one.</p>
-    <button class="rj-btn rj-blue" id="bkTest" type="button">Test connection</button> <button class="rj-btn rj-primary" id="bkSave" type="button">Save backup server</button>
-    <p class="rj-hint" id="bkMsg"></p>
   </div>
 </div>
 <script src="common.js"></script>

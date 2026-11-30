@@ -337,11 +337,12 @@ async function onPage(page, file) { return waitFor(async () => { try { return pa
   A.S.kitchen.delete('CJ261122W1-08');
   // a slow website upload must not hold back running orders from other devices
   A.S.pushDelayMs = 8000;
-  await call(page, 'pos:save', { action: 'pay', orderType: 2, lines: [{ food_menu_id: 11, qty: 1 }] });
+  const slow = await call(page, 'pos:save', { action: 'pay', orderType: 2, lines: [{ food_menu_id: 11, qty: 1 }] });
   await new Promise((r) => setTimeout(r, 800));
   A.S.addRemoteRunning('CJ261122W1-77', 1);
   check('a running order from another device shows within seconds even while an upload is slow', await waitFor(async () => (await page.textContent('#order_details_holder')).includes('CJ261122W1-77'), 6000));
   A.S.pushDelayMs = 0; A.S.kitchen.delete('CJ261122W1-77');
+  check('and the slow upload still arrives', await waitFor(() => A.S.sales.has(slow.saleNo), 20000));
   await waitFor(async () => !(await page.textContent('#order_details_holder')).includes('CJ261122W1-08'), 20000);
   for (const r of await call(page, 'pos:running')) await call(page, 'pos:cancel', r.id);
 

@@ -101,7 +101,9 @@ class Db {
     const add = (t, c, type) => { const have = this.db.prepare(`PRAGMA table_info(${t})`).all().map((x) => x.name); if (!have.includes(c)) this.db.exec(`ALTER TABLE ${t} ADD COLUMN ${c} ${type}`); };
     for (const c of ['table_design_content', 'floor_bg_color', 'ordered_bg_color', 'ordered_border_color', 'ordered_text_color']) add('tbl_areas', c, 'TEXT');
     add('tbl_users', 'pos_access', 'TEXT');
-    add('tbl_users', 'web_access', 'TEXT');   // 2.7.1: the website's menu_objects (report permissions)
+    add('tbl_users', 'web_access', 'TEXT');
+    // backup website (2.7.3): the customer's number there, and whether the backup website still needs it (1 changed, 2 new)
+    add('tbl_customers', 'backup_id', 'INTEGER'); add('tbl_customers', 'bk_pending', 'INTEGER DEFAULT 0');   // 2.7.1: the website's menu_objects (report permissions)
     add('tbl_customers', 'rj_pending', 'INTEGER DEFAULT 0');
     add('tbl_sales', 'uploaded_by', 'INTEGER');     // whose website sign-in uploaded the sale (the website records that person)
     add('tbl_customers', 'phone', 'TEXT');
@@ -158,10 +160,12 @@ class Db {
     const id = Number(c.id) > 0 ? Number(c.id) : -Date.now();
     const row = { id, name: String(c.name || '').trim(), phone: String(c.phone || '').trim(), email: String(c.email || '').trim(), address: String(c.address || '').trim(), rj_pending: 1, del_status: 'Live' };
     const ex = this.customer(id);
-    if (ex) this.db.prepare('UPDATE tbl_customers SET name=?, phone=?, email=?, address=?, rj_pending=1 WHERE id=?').run(row.name, row.phone, row.email, row.address, id);
-    else this.upsert('tbl_customers', row);
+    if (ex) this.db.prepare('UPDATE tbl_customers SET name=?, phone=?, email=?, address=?, rj_pending=1, bk_pending=CASE WHEN bk_pending=2 THEN 2 ELSE 1 END WHERE id=?').run(row.name, row.phone, row.email, row.address, id);
+    else this.upsert('tbl_customers', { ...row, bk_pending: id < 0 ? 2 : 1 });
     return this.customer(id);
   }
+  backupCustomers() { return this.db.prepare('SELECT * FROM tbl_customers WHERE bk_pending > 0 AND id > 0 AND rj_pending = 0 ORDER BY id').all(); }
+  backupCustomerDone(id, backupId) { this.db.prepare('UPDATE tbl_customers SET bk_pending=0, backup_id=? WHERE id=?').run(backupId, id); }
   pendingCustomers() { return this.db.prepare('SELECT * FROM tbl_customers WHERE rj_pending=1 ORDER BY id').all(); }
   // the website gave the new customer its number: use it everywhere
   customerSynced(oldId, newId) {
@@ -415,12 +419,12 @@ class Db {
   backupPending(limit = 25) {
     // paid sales, running orders (every change), and running orders cancelled after the backup had them
     return this.db.prepare(`SELECT id, sale_no, user_id, updated_at, backup_attempts FROM tbl_sales WHERE (backup_ver IS NULL OR backup_ver != updated_at)
-      AND ((order_status=3 AND sync_status IN ('pending','synced')) OR sync_status='running' OR (sync_status='cancelled' AND backup_ver IS NOT NULL))
+      AND ((order_status=3 AND sync_status IN ('pending','synced')) OR (sync_status='running' AND (origin IS NULL OR origin != 'server' OR server_hash IS NULL)) OR (sync_status='cancelled' AND backup_ver IS NOT NULL))
       ORDER BY backup_attempts, (sync_status='running') DESC, created_at LIMIT ?`).all(limit);
   }
   backupCount() {
     return this.db.prepare(`SELECT COUNT(*) n FROM tbl_sales WHERE (backup_ver IS NULL OR backup_ver != updated_at)
-      AND ((order_status=3 AND sync_status IN ('pending','synced')) OR sync_status='running' OR (sync_status='cancelled' AND backup_ver IS NOT NULL))`).get().n;
+      AND ((order_status=3 AND sync_status IN ('pending','synced')) OR (sync_status='running' AND (origin IS NULL OR origin != 'server' OR server_hash IS NULL)) OR (sync_status='cancelled' AND backup_ver IS NOT NULL))`).get().n;
   }
   backupDone(id, ver) { this.db.prepare('UPDATE tbl_sales SET backup_ver=?, backup_at=?, backup_error=NULL, backup_attempts=0 WHERE id=?').run(ver, Date.now(), id); }
   backupFailed(id, msg) { this.db.prepare('UPDATE tbl_sales SET backup_attempts=COALESCE(backup_attempts,0)+1, backup_error=? WHERE id=?').run(String(msg || '').slice(0, 300), id); }

@@ -1,4 +1,4 @@
-# Rojey POS 2.7.2: how to use
+# Rojey POS 2.7.3: how to use
 
 Rojey POS 2.5 is a till program for Windows. It has its own database, so it keeps working when there is no internet. It sends everything to your website (pos.rojeycreamery.com) by itself when the internet is back. Nothing on the website needs to change.
 
@@ -78,34 +78,30 @@ Like the website: select a running order and press **Split Bill** (or open *Orde
 
 Items the kitchen already has are not sent to the kitchen again.
 
-## Backup server (admin)
+## Backup website (admin)
 
-Every paid sale can also go into a backup database, for example the copy of the website database on your VPS. **The website still gets every order exactly as before.** The backup has its own queue: if the backup is down, the website keeps getting sales; if the website is down, the backup keeps getting them. Sales wait on the till until each one has them, so nothing is lost.
+A second copy of your website (for example **posbackup.gokatale.tech**) can get everything this till does, at the same time as the main website. No IP addresses, database names or passwords: just the link. It uses the same sign-ins as the main website.
 
-Set it up once on each till: **Settings > 6. Backup server**.
+Set it up once on each till: **Settings > 1. Website > Backup website address**. Type the link, press **Check**, then **Save**. Leave it empty to turn it off.
 
-1. Tick **Send every sale to the backup server too**.
-2. SSH address, SSH port, tunnel user and tunnel password: the tunnel-only user made on the VPS (for example `rojeyapp` on port 10087). **Never the server's administrator password.**
-3. Database address `127.0.0.1`, port `3306`, database name (for example `arua`), database user and password (for example `rojey_backup`).
-4. Press **Test connection**. It says how many tables and sales it found, or exactly what is wrong (tunnel password, database password, no such database).
-5. Press **Save backup server**. Sales already on the till are copied first, then every new sale within seconds.
+- Every order change goes to both websites within seconds: new orders, changes, KOT and bill, cancelled orders, split bills, paid sales, and new or changed customers. Sales already on the till are sent there first.
+- Each website has its own queue. If the backup website is down, the main website keeps getting everything, and the backup catches up by itself when it is back. If the main website is down, the backup website keeps getting everything. Nothing is lost.
+- A new customer gets its own number on each website; the till sends each website its own number.
+- Settings, menu, prices, tables, users and permissions still come from the main website only. Running orders from other tills come from the main website.
+- Settings shows whether the backup website is working and how many order changes are waiting for it. The green sync button sends to both.
 
-Passwords are kept encrypted on the till; leave a password box empty to keep the saved one. The settings section shows whether the backup is working and how many sales are waiting for it. The green sync button sends to both.
-
-The rows written are the same ones the website writes for a sale (sale, items with full names, modifiers, payments, tables, stock used), so the website's own reports work on the backup database too.
-
-**Reports from the backup:** on the **Sales** screen choose **Show: Backup server**, then the **Report**: *Sales list*, *Summary* (totals, payment methods, order types), *By person*, or *Items sold*. Filter by person, order type, and date and time to the minute.
+The old "Backup server" (SSH and database) settings from 2.7.0 are gone; the till removes them by itself.
 
 ## Reports
 
 Press the chart button at the top of the POS. You get the website's reports inside the till: Z report, register, daily and monthly sales, detailed sales, food sales, food sales by category, modifiers, sales by cashier and by waiter, payment methods, order types, sales by hour, VAT, tips, service and delivery charges, customers, customer due, discounts, expenses, purchases and wastes. Filter by date and 24-hour time, cashier, waiter, order type and payment method, as on the website. Today, Yesterday and This month fill in the dates. Print prints the report. The screen refreshes every 20 seconds.
 
 "Read from" picks where the numbers come from:
-- **Backup server (all tills)**: the copy on your VPS. Fast, and works when the website is slow or down. If it does not answer, the till reads the same report from the website, then from this computer, and says so.
-- **Website (online)**: the website's own report page, read with the signed-in person's website sign-in. Shows the web POS sales too, exactly as the website shows them.
-- **This computer**: only this till's sales (kept for the days set in Settings).
+- **Main website (all tills)**: the website's own report page, read with the signed-in person's sign-in, exactly as the website shows it.
+- **Backup website (all tills)**: the same report from the backup website.
+- **This computer only**: this till's own sales (kept for the days set in Settings). It also has reports the website does not have (by hour, by order type, modifiers and more).
 
-The backup database is used only for report data. Menu, users, permissions, orders and syncing still come from the website, as before.
+If the chosen website does not answer, the till reads the same report from the other website, then from this computer, and says so. The **Sales** screen can also show the sales list of the backup website.
 
 **Who sees what.** Exactly the person's role on the website (Role there). Admins see every report. Anyone else sees only the reports their role has on the website, as on the website. A role with no report gets no Reports button.
 

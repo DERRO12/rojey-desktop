@@ -5,6 +5,7 @@ const crypto = require('crypto');
 
 const DEFAULTS = {
   baseUrl: '',
+  backupUrl: '',          // 2.7.3: a second copy of the website that gets every order change too
   receiptPrinter: '',
   kitchenPrinter: '',      // used for any kitchen without its own printer
   kitchenPrinters: {},     // { "<kitchen id>": "Windows printer name" or ["printer 1", "printer 2"] }
