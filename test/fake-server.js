@@ -111,6 +111,7 @@ function createFakeServer() {
       return res.end(JSON.stringify({ status: true, users: S.users.map((x) => ({ id: x.id, full_name: x.full_name, email_address: x.email, password: md5(x.password), login_pin: x.pin, designation: x.designation, role: x.role })), kitchen_categories: [], products: [] }));
     }
     if (!user) return redirect(res, base + 'Authentication/index');
+    if (p === 'Authentication/logOut') { S.logouts = (S.logouts || []).concat([user.id]); S.sessions.delete(sid); return redirect(res, base + 'Authentication/index'); }
 
     if (p === 'Sale/POS') return redirect(res, base + 'POSChecker/posAndWaiterMiddleman');
     if (p === 'POSChecker/posAndWaiterMiddleman') {

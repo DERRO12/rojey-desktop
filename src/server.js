@@ -244,6 +244,13 @@ class Server {
     return this.postJson(key, 'Sale/get_all_running_order_for_new_pc', { sale_no_all: ownNos.join(','), sale_no_all_for_invoice: allNos.join(',') }, 10000);
   }
 
+  // the website's own sign-out (Authentication/logOut): it closes the row in its login log
+  async logoutWebsite(key) {
+    const r = await request(jar(key), this.url('Authentication/logOut'), { timeout: 20000 });
+    this.loggedIn.delete(key);
+    return { ok: r.status > 0 && r.status < 500 };
+  }
+
   async logout(key) {
     try { await jar(key).clearStorageData({ storages: ['cookies'] }); } catch { /* */ }
     this.loggedIn.delete(key);

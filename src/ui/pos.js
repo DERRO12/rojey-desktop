@@ -858,6 +858,15 @@
     $('#rj_pending').textContent = waiting ? '(' + waiting + ')' : '';
     a.title = (st.online ? 'Connected to ' + st.baseUrl : 'No connection to ' + st.baseUrl + '. Billing continues; orders upload by themselves later.') +
       `\nWaiting to upload: ${waiting}\nLast upload: ${RJ.fmtTime(st.lastSync)}\nMenu downloaded: ${RJ.fmtTime(st.lastPull)}` + (st.lastError ? '\nLast problem: ' + st.lastError : '');
+    // the backup database: its own count, and a clear flag when it is not set up or not reachable
+    const b = st.backup || {}; const flag = $('#rj_backup_flag');
+    if (flag) {
+      const bw = b.on ? (b.pending || 0) : 0;
+      flag.textContent = !b.on ? 'No backup' : b.ok === false ? 'Backup down' + (bw ? ' (' + bw + ')' : '') : bw ? 'Backup (' + bw + ')' : '';
+      flag.style.display = flag.textContent ? '' : 'none';
+      flag.classList.toggle('rj-bad', !b.on || b.ok === false);
+    }
+    a.title += b.on ? `\nBackup server: ${b.ok === false ? 'not reachable' + (b.lastError ? ' (' + b.lastError + ')' : '') : 'connected'}\nWaiting for the backup: ${b.pending || 0}` : '\nBackup server: NOT SET UP (Settings > 6)';
     $('#sync_online i').classList.toggle('fa-spin', !!st.syncing);
     $('#rj_refresh i').classList.toggle('rj-pulse', !!st.pulling);
   }

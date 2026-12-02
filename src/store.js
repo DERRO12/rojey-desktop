@@ -5,7 +5,7 @@ const crypto = require('crypto');
 
 const DEFAULTS = {
   baseUrl: '',
-  backupUrl: '',          // 2.7.3: a second copy of the website that gets every order change too
+  livePerms: true,        // denis 2026-12-02: role changes at once (re-sign in every 25 s; adds rows to the website's login log)
   receiptPrinter: '',
   kitchenPrinter: '',      // used for any kitchen without its own printer
   kitchenPrinters: {},     // { "<kitchen id>": "Windows printer name" or ["printer 1", "printer 2"] }

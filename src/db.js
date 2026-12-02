@@ -95,15 +95,13 @@ function nowDateTime(d = new Date()) {
 class Db {
   constructor(file) {
     this.db = new DatabaseSync(file);
-    this.db.exec('PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=3000;');
+    this.db.exec('PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA busy_timeout=3000;');
     this.db.exec(SCHEMA);
     // columns added after 2.0.0 (older databases get them here)
     const add = (t, c, type) => { const have = this.db.prepare(`PRAGMA table_info(${t})`).all().map((x) => x.name); if (!have.includes(c)) this.db.exec(`ALTER TABLE ${t} ADD COLUMN ${c} ${type}`); };
     for (const c of ['table_design_content', 'floor_bg_color', 'ordered_bg_color', 'ordered_border_color', 'ordered_text_color']) add('tbl_areas', c, 'TEXT');
     add('tbl_users', 'pos_access', 'TEXT');
-    add('tbl_users', 'web_access', 'TEXT');
-    // backup website (2.7.3): the customer's number there, and whether the backup website still needs it (1 changed, 2 new)
-    add('tbl_customers', 'backup_id', 'INTEGER'); add('tbl_customers', 'bk_pending', 'INTEGER DEFAULT 0');   // 2.7.1: the website's menu_objects (report permissions)
+    add('tbl_users', 'web_access', 'TEXT');   // 2.7.1: the website's menu_objects (report permissions)
     add('tbl_customers', 'rj_pending', 'INTEGER DEFAULT 0');
     add('tbl_sales', 'uploaded_by', 'INTEGER');     // whose website sign-in uploaded the sale (the website records that person)
     add('tbl_customers', 'phone', 'TEXT');
@@ -160,12 +158,10 @@ class Db {
     const id = Number(c.id) > 0 ? Number(c.id) : -Date.now();
     const row = { id, name: String(c.name || '').trim(), phone: String(c.phone || '').trim(), email: String(c.email || '').trim(), address: String(c.address || '').trim(), rj_pending: 1, del_status: 'Live' };
     const ex = this.customer(id);
-    if (ex) this.db.prepare('UPDATE tbl_customers SET name=?, phone=?, email=?, address=?, rj_pending=1, bk_pending=CASE WHEN bk_pending=2 THEN 2 ELSE 1 END WHERE id=?').run(row.name, row.phone, row.email, row.address, id);
-    else this.upsert('tbl_customers', { ...row, bk_pending: id < 0 ? 2 : 1 });
+    if (ex) this.db.prepare('UPDATE tbl_customers SET name=?, phone=?, email=?, address=?, rj_pending=1 WHERE id=?').run(row.name, row.phone, row.email, row.address, id);
+    else this.upsert('tbl_customers', row);
     return this.customer(id);
   }
-  backupCustomers() { return this.db.prepare('SELECT * FROM tbl_customers WHERE bk_pending > 0 AND id > 0 AND rj_pending = 0 ORDER BY id').all(); }
-  backupCustomerDone(id, backupId) { this.db.prepare('UPDATE tbl_customers SET bk_pending=0, backup_id=? WHERE id=?').run(backupId, id); }
   pendingCustomers() { return this.db.prepare('SELECT * FROM tbl_customers WHERE rj_pending=1 ORDER BY id').all(); }
   // the website gave the new customer its number: use it everywhere
   customerSynced(oldId, newId) {
@@ -380,6 +376,15 @@ class Db {
     let n = 0; for (const id of ids) n += st.run(id).changes; return n;
   }
 
+  // paid sales this till uploaded lately, to check they are really on the website / in the backup
+  syncedPaidSince(ms) {
+    return this.db.prepare("SELECT id, sale_no, user_id, updated_at, backup_ver FROM tbl_sales WHERE sync_status='synced' AND order_status=3 AND COALESCE(synced_at, updated_at) >= ? ORDER BY updated_at DESC").all(ms);
+  }
+  backupForget(ids) { const st = this.db.prepare('UPDATE tbl_sales SET backup_ver=NULL WHERE id=?'); for (const id of ids) st.run(id); }
+  // this till's own running order that the website lost: share it with the website again
+  reshare(saleNo) {
+    return this.db.prepare("UPDATE tbl_sales SET kitchen_sync='pending', server_hash=NULL WHERE sale_no=? AND sync_status='running' AND (kitchen_sync IS NULL OR kitchen_sync='done')").run(saleNo).changes;
+  }
   paidSince(dateTime) {
     return this.db.prepare("SELECT id FROM tbl_sales WHERE sync_status='synced' AND order_status=3 AND uploaded_by IS NULL AND COALESCE(paid_date_time, date_time) >= ?").all(dateTime).map((r) => r.id);
   }
@@ -419,12 +424,12 @@ class Db {
   backupPending(limit = 25) {
     // paid sales, running orders (every change), and running orders cancelled after the backup had them
     return this.db.prepare(`SELECT id, sale_no, user_id, updated_at, backup_attempts FROM tbl_sales WHERE (backup_ver IS NULL OR backup_ver != updated_at)
-      AND ((order_status=3 AND sync_status IN ('pending','synced')) OR (sync_status='running' AND (origin IS NULL OR origin != 'server' OR server_hash IS NULL)) OR (sync_status='cancelled' AND backup_ver IS NOT NULL))
+      AND ((order_status=3 AND sync_status IN ('pending','synced')) OR sync_status='running' OR (sync_status='cancelled' AND backup_ver IS NOT NULL))
       ORDER BY (backup_attempts >= 3), updated_at DESC LIMIT ?`).all(limit);   // the newest change first: an old backlog never holds up a new sale
   }
   backupCount() {
     return this.db.prepare(`SELECT COUNT(*) n FROM tbl_sales WHERE (backup_ver IS NULL OR backup_ver != updated_at)
-      AND ((order_status=3 AND sync_status IN ('pending','synced')) OR (sync_status='running' AND (origin IS NULL OR origin != 'server' OR server_hash IS NULL)) OR (sync_status='cancelled' AND backup_ver IS NOT NULL))`).get().n;
+      AND ((order_status=3 AND sync_status IN ('pending','synced')) OR sync_status='running' OR (sync_status='cancelled' AND backup_ver IS NOT NULL))`).get().n;
   }
   backupDone(id, ver) { this.db.prepare('UPDATE tbl_sales SET backup_ver=?, backup_at=?, backup_error=NULL, backup_attempts=0 WHERE id=?').run(ver, Date.now(), id); }
   backupFailed(id, msg) { this.db.prepare('UPDATE tbl_sales SET backup_attempts=COALESCE(backup_attempts,0)+1, backup_error=? WHERE id=?').run(String(msg || '').slice(0, 300), id); }

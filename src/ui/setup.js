@@ -10,7 +10,6 @@
     data = await api.call('setup:get');
     const c = data.cfg;
     $('#baseUrl').value = c.baseUrl || '';
-    $('#backupUrl').value = c.backupUrl || '';
     $('#receiptPrinter').innerHTML = options(data.printers, c.receiptPrinter, 'Windows default printer');
     $('#kitchenPrinter').innerHTML = options(data.printers, c.kitchenPrinter, 'Same as receipt printer');
     $('#paperWidth').value = c.paperWidth || '80';
@@ -77,7 +76,7 @@
     const kp = {};
     $$('[data-kitchen]').forEach((s) => { if (!s.value) return; const id = s.dataset.kitchen; kp[id] = kp[id] ? [].concat(kp[id], s.value) : s.value; });
     return {
-      baseUrl: $('#baseUrl').value.trim(), backupUrl: $('#backupUrl').value.trim(), receiptPrinter: $('#receiptPrinter').value, kitchenPrinter: $('#kitchenPrinter').value, kitchenPrinters: kp,
+      baseUrl: $('#baseUrl').value.trim(), receiptPrinter: $('#receiptPrinter').value, kitchenPrinter: $('#kitchenPrinter').value, kitchenPrinters: kp,
       paperWidth: $('#paperWidth').value, kotCopies: Math.max(1, Number($('#kotCopies').value) || 1), receiptCopies: Math.max(1, Number($('#receiptCopies').value) || 1),
       autoPrintReceipt: $('#autoPrintReceipt').checked, keepSyncedDays: Number($('#keepSyncedDays').value), counterId: $('#counterId').value.trim(),
       autoOpenRegister: $('#autoOpenRegister').checked, startFullscreen: $('#startFullscreen').checked, taxesOn: $('#taxesOn').checked, taxNames: $$('#taxList [data-tax]').filter((x) => x.checked).map((x) => x.dataset.tax), autoUpdate: $('#autoUpdate').checked,
@@ -105,22 +104,40 @@
     toast('Saved');
     setTimeout(() => api.call('setup:done'), 400);
   };
-  // ------------------------------------------------------------------ backup website
-  $('#checkBackup').onclick = async () => {
-    if (!$('#backupUrl').value.trim()) { $('#backupMsg').textContent = 'Off (no backup website).'; return; }
-    $('#backupMsg').textContent = 'Checking…'; $('#backupMsg').className = 'rj-hint';
-    const r = await api.call('setup:test-site', $('#backupUrl').value);
-    $('#backupMsg').textContent = r.ok ? 'Found it: ' + r.baseUrl + '. Press Save to use it.' : r.error;
-    $('#backupMsg').className = 'rj-hint ' + (r.ok ? 'rj-ok' : 'rj-bad');
-    if (r.ok) $('#backupUrl').value = r.baseUrl;
-  };
-  function bkStatus(st) {
-    if (!st || !st.on) return '';
-    return 'Backup website: ' + (st.ok === false ? 'not reachable now (' + (st.lastError || '') + '). Orders wait on this computer and go there by themselves. ' : st.ok ? 'working. ' : '') + `Waiting for it: ${st.pending}.` + (st.lastAt ? ' Last sent: ' + RJ.fmtTime(st.lastAt) + '.' : '');
+  // ------------------------------------------------------------------ backup server (admin)
+  function bkCollect() {
+    return { enabled: $('#bkOn').checked, sshHost: $('#bkSshHost').value, sshPort: $('#bkSshPort').value, sshUser: $('#bkSshUser').value, sshPassword: $('#bkSshPass').value,
+      dbHost: $('#bkDbHost').value, dbPort: $('#bkDbPort').value, dbName: $('#bkDbName').value, dbUser: $('#bkDbUser').value, dbPassword: $('#bkDbPass').value };
   }
-  if (window.rojey.on) window.rojey.on('status', (st) => { if (st && st.backup && st.backup.on && !$('#backupMsg').classList.contains('rj-bad')) $('#backupMsg').textContent = bkStatus(st.backup); });
+  function bkStatus(st) {
+    if (!st || !st.on) return 'Off.';
+    return (st.ok === false ? 'Not reachable now: ' + (st.lastError || '') + '. Sales wait on this computer and go up by themselves. ' : st.ok ? 'Working. ' : '') + `Waiting for the backup: ${st.pending}.` + (st.lastAt ? ' Last written: ' + RJ.fmtTime(st.lastAt) + '.' : '');
+  }
+  async function bkLoad() {
+    if (!data || !data.isAdmin) return;
+    const r = await api.call('backup:get'); if (!r || r.ok === false) return;
+    const c = r.cfg; $('#backupSec').style.display = '';
+    $('#bkOn').checked = c.enabled; $('#bkSshHost').value = c.sshHost; $('#bkSshPort').value = c.sshPort || ''; $('#bkSshUser').value = c.sshUser;
+    $('#bkDbHost').value = c.dbHost; $('#bkDbPort').value = c.dbPort || ''; $('#bkDbName').value = c.dbName; $('#bkDbUser').value = c.dbUser;
+    $('#bkSshPass').placeholder = c.hasSshPassword ? '(saved)' : ''; $('#bkDbPass').placeholder = c.hasDbPassword ? '(saved)' : '';
+    $('#bkMsg').textContent = bkStatus(r.status);
+  }
+  $('#bkTest').onclick = async () => {
+    $('#bkMsg').textContent = 'Connecting...';
+    const r = await api.call('backup:test', bkCollect());
+    if (!r || !r.ok) { $('#bkMsg').textContent = 'Not working: ' + ((r && r.error) || 'no answer'); return toast((r && r.error) || 'Not working', 'error', 6000); }
+    $('#bkMsg').textContent = `Connected: ${r.version}, ${r.tables} tables, ${r.sales} sales in it.` + (r.missingOther && r.missingOther.length ? ' Not in it yet: ' + r.missingOther.join(', ') + ' (reports show names from this till).' : '');
+    toast('Backup server works', 'success');
+  };
+  $('#bkSave').onclick = async () => {
+    const r = await api.call('backup:save', bkCollect());
+    if (!r || r.ok === false) return toast((r && r.error) || 'Not saved', 'error', 5000);
+    $('#bkSshPass').value = ''; $('#bkDbPass').value = '';
+    toast('Backup server saved'); bkLoad();
+  };
+  if (window.rojey.on) window.rojey.on('status', (st) => { if (st && st.backup && $('#backupSec').style.display === '') $('#bkMsg').textContent = bkStatus(st.backup); });
 
   $('#back').onclick = () => api.call('setup:done');
   $('#logs').onclick = (e) => { e.preventDefault(); api.call('app:logs'); };
-  load();
+  load().then(bkLoad);
 })();

@@ -42,7 +42,7 @@ async function launch() {
   const app = await electron.launch({
     executablePath: path.join(ROOT, 'node_modules/electron/dist/electron'),
     args: [ROOT, '--no-sandbox'],
-    env: { ...process.env, ROJEY_USER_DATA: USER_DATA, ROJEY_PRINT_DIR: PRINT_DIR, ROJEY_PROBE_MS: '700', ROJEY_SYNC_MS: '600', ROJEY_MASTER_MS: '4000', ROJEY_PERM_MS: '3000', ROJEY_BROKEN_RETRY_MS: '2000' },
+    env: { ...process.env, ROJEY_USER_DATA: USER_DATA, ROJEY_PRINT_DIR: PRINT_DIR, ROJEY_PROBE_MS: '700', ROJEY_SYNC_MS: '600', ROJEY_MASTER_MS: '4000', ROJEY_PERM_MS: '3000', ROJEY_VERIFY_MS: '3000', ROJEY_BROKEN_RETRY_MS: '2000' },
   });
   const page = await app.firstWindow();
   page.on('pageerror', (e) => console.log('  [page error] ' + e.message));
@@ -343,6 +343,18 @@ async function onPage(page, file) { return waitFor(async () => { try { return pa
   check('a running order from another device shows within seconds even while an upload is slow', await waitFor(async () => (await page.textContent('#order_details_holder')).includes('CJ261122W1-77'), 6000));
   A.S.pushDelayMs = 0; A.S.kitchen.delete('CJ261122W1-77');
   check('and the slow upload still arrives', await waitFor(() => A.S.sales.has(slow.saleNo), 20000));
+  console.log('2.8: no sale is ever lost');
+  // a sale the website lost (deleted, "reset daily sales", a reply that lied): the check finds it and sends it again
+  A.S.sales.delete(slow.saleNo);
+  check('a sale missing on the website is found and sent again by itself', await waitFor(() => A.S.sales.has(slow.saleNo), 20000));
+  // this till's own running order vanishes from the website without being paid: kept here and sent again
+  const keep = await call(page, 'pos:save', { action: 'kot', orderType: 2, waiterId: 8, waiterName: 'Waiter Ann', lines: [{ food_menu_id: 11, qty: 1 }] });
+  await waitFor(() => A.S.kitchen.has(keep.saleNo), 10000);
+  await new Promise((r) => setTimeout(r, 3000));
+  A.S.kitchen.delete(keep.saleNo);
+  check('an own running order the website lost is sent to it again', await waitFor(() => A.S.kitchen.has(keep.saleNo), 30000));
+  check('and it is still open on this till', (await call(page, 'pos:running')).some((r) => r.sale_no === keep.saleNo));
+  await call(page, 'pos:cancel', keep.saleId);
   await waitFor(async () => !(await page.textContent('#order_details_holder')).includes('CJ261122W1-08'), 20000);
   for (const r of await call(page, 'pos:running')) await call(page, 'pos:cancel', r.id);
 
@@ -366,6 +378,7 @@ async function onPage(page, file) { return waitFor(async () => { try { return pa
   check('admin leaves a running order', handOver.ok && handOver.sale.user_name === 'Admin User', handOver);
   await page.click('#rj_logout');
   check('logout goes to sign in', await onPage(page, 'login.html'));
+  check('signing out on the till signs out on the website too (its login log closes)', await waitFor(() => (A.S.logouts || []).length >= 1, 15000), A.S.logouts);
   await page.click('#tab_pin');
   for (const d of '2222') await page.click(`#pinpad [data-k="${d}"]`);
   check('PIN sign in works', await onPage(page, 'pos.html'));

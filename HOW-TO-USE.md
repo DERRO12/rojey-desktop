@@ -1,4 +1,4 @@
-# Rojey POS 2.7.4: how to use
+# Rojey POS 2.8.0: how to use
 
 Rojey POS 2.5 is a till program for Windows. It has its own database, so it keeps working when there is no internet. It sends everything to your website (pos.rojeycreamery.com) by itself when the internet is back. Nothing on the website needs to change.
 
@@ -78,31 +78,42 @@ Like the website: select a running order and press **Split Bill** (or open *Orde
 
 Items the kitchen already has are not sent to the kitchen again.
 
-## Backup website (admin)
+## No sale is ever lost (2.8.0)
 
-A second copy of your website (for example **posbackup.gokatale.tech**) can get everything this till does, at the same time as the main website. No IP addresses, database names or passwords: just the link. It uses the same sign-ins as the main website.
+- **Every sale goes to two places at the same moment:** the main website and the backup database on your VPS. Each has its own queue, so one being slow or down never holds up the other. A sale waits on the till until each of them has it, and is retried every few seconds.
+- **Proof check every 2 minutes.** The till asks the website and the backup database which of its paid sales from the last 3 days they really have. Any sale that is missing (deleted, *Reset daily sales*, a lost reply, a crash on the website) is sent again by itself, with the same order number, so it is never counted twice.
+- **This till's own running orders are never dropped.** If the website stops listing an order placed on this till (table reset, merge, reset daily sales) and it was not paid there, the till keeps it open and sends it to the website again. Only paying or cancelling it closes it. Orders from other tills still close here when they are closed there.
+- **Power cuts:** every order is written to the disk before the till says it is saved.
+- **Updates wait for uploads.** A new version installs only when every sale and order change is on the website and the backup.
+- The status button shows the number still waiting for the website, and a flag for the backup: **Backup (3)** = 3 waiting for the backup, red **Backup down** = it cannot reach the backup server, red **No backup** = the backup is not set up on this till (fix it in Settings > 6).
+- Sales are cleared from the till after the kept days only when both the website and the backup have them.
 
-Set it up once on each till: **Settings > 1. Website > Backup website address**. Type the link, press **Check**, then **Save**. Leave it empty to turn it off.
+## Backup server (admin)
 
-- Every order change goes to both websites at once (2.7.4: the newest change goes first, several are sent at the same time, and a change made while an upload is running is sent the moment it ends): new orders, changes, KOT and bill, cancelled orders, split bills, paid sales, and new or changed customers. Sales already on the till are sent there first.
-- Each website has its own queue. If the backup website is down, the main website keeps getting everything, and the backup catches up by itself when it is back. If the main website is down, the backup website keeps getting everything. Nothing is lost.
-- A new customer gets its own number on each website; the till sends each website its own number.
-- Only orders made on a Rojey POS till go to the backup website. Orders made in a web browser on the main website do not pass through a till, so the till cannot copy them.
-- Settings, menu, prices, tables, users and permissions still come from the main website only. Running orders from other tills come from the main website.
-- Settings shows whether the backup website is working and how many order changes are waiting for it. The green sync button sends to both.
+Every sale and running order also goes **straight into the backup database** on your VPS (not through a website). The main website still gets everything exactly as before.
 
-The old "Backup server" (SSH and database) settings from 2.7.0 are gone; the till removes them by itself.
+Set it up once on **each** till: **Settings > 6. Backup server**. Type the values the VPS setup script printed (`deploy/setup-db-sync-user.sh`):
+
+1. Tick **Send every sale to the backup server too**.
+2. SSH address `93.127.133.65`, SSH port `22`, tunnel user `rojeyapp` and its tunnel password. **Never the server's administrator password.**
+3. Database address `127.0.0.1`, port `3306`, database name (`arua` for the arua till, `rojey_backup` for the pos till), database user `rojey_backup` and its password.
+4. Press **Test connection**. It says how many tables and sales it found, or exactly what is wrong.
+5. Press **Save backup server**. Sales already on the till are copied first, then every new sale within seconds.
+
+Passwords are kept encrypted on the till; leave a password box empty to keep the saved one. The rows written are the same ones the website writes (sale, items, modifiers, payments, tables, stock used), so the website's own reports work on the backup database too. Orders made in a web browser on the main website do not pass through a till, so they are not copied.
+
+The "Backup website address" of 2.7.3 and 2.7.4 is gone: tills that had it need the backup server typed in Settings > 6.
 
 ## Reports
 
 Press the chart button at the top of the POS. You get the website's reports inside the till: Z report, register, daily and monthly sales, detailed sales, food sales, food sales by category, modifiers, sales by cashier and by waiter, payment methods, order types, sales by hour, VAT, tips, service and delivery charges, customers, customer due, discounts, expenses, purchases and wastes. Filter by date and 24-hour time, cashier, waiter, order type and payment method, as on the website. Today, Yesterday and This month fill in the dates. Print prints the report. The screen refreshes every 20 seconds.
 
 "Read from" picks where the numbers come from:
-- **Main website (all tills)**: the website's own report page, read with the signed-in person's sign-in, exactly as the website shows it.
-- **Backup website (all tills)**: the same report from the backup website.
-- **This computer only**: this till's own sales (kept for the days set in Settings). It also has reports the website does not have (by hour, by order type, modifiers and more).
+- **Backup server (all tills)**: the copy on your VPS. Fast, and works when the website is slow or down. If it does not answer, the till reads the same report from the website, then from this computer, and says so.
+- **Website (online)**: the website's own report page, read with the signed-in person's website sign-in. Shows the web POS sales too, exactly as the website shows them.
+- **This computer**: only this till's sales (kept for the days set in Settings).
 
-If the chosen website does not answer, the till reads the same report from the other website, then from this computer, and says so. The **Sales** screen can also show the sales list of the backup website.
+The backup database is used only for report data. Menu, users, permissions, orders and syncing still come from the website, as before.
 
 **Who sees what.** Exactly the person's role on the website (Role there). Admins see every report. Anyone else sees only the reports their role has on the website, as on the website. A role with no report gets no Reports button.
 
@@ -138,6 +149,8 @@ A waiter becomes the order's waiter; anyone else becomes the person in charge of
 - The screen fits itself to the window, from a small 800 × 540 screen up to large monitors, so all buttons stay visible.
 
 ## Signing in
+
+**Login log.** Signing in on the till writes the same login row on the website as signing in there, and **signing out on the till also signs out on the website**, so the website's login log shows the time out. If orders are still waiting to upload, the website sign-out waits until they are up. To pick up role changes within about 30 seconds, the till renews its website sign-in in the background, which can add extra login rows.
 
 - **Email & Password** or **PIN** (the 4-digit login PIN set on the website). The PIN signs in as soon as the 4th digit is typed.
 - With internet, the website checks the sign-in, so a new or changed password or PIN works at once.

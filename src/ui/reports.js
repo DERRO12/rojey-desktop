@@ -51,7 +51,7 @@
       const def = info.reports.find((x) => x.id === kind);
       $('#title').textContent = (def ? def.name : 'Reports') + (def && def.scope === 'mine' ? ' (' + info.me.name + ')' : '');
       if (!r || r.ok === false) { $('#cards').innerHTML = ''; $('#out').innerHTML = `<p class="rj-warn">${esc((r && r.error) || 'Could not load')}</p>`; $('#sub').textContent = ''; if (!quiet) toast((r && r.error) || 'Could not load', 'error', 5000); return; }
-      $('#sub').textContent = (r.source === 'backup' ? 'From the backup website' : r.source === 'web' ? 'From the main website' : 'From this computer') + ' · ' + (f.from || 'the start') + ' to ' + (f.to || 'now') + ' · updated ' + RJ.fmtTime(r.at) + (r.note ? ' · ' + r.note : '');
+      $('#sub').textContent = (r.source === 'backup' ? 'From the backup server' : r.source === 'web' ? 'From the website' : 'From this computer') + ' · ' + (f.from || 'the start') + ' to ' + (f.to || 'now') + ' · updated ' + RJ.fmtTime(r.at) + (r.note ? ' · ' + r.note : '');
       $('#cards').innerHTML = (r.cards || []).map((c) => `<div>${esc(c.label)}<b>${c.money ? C.money(c.value, S) : c.value}</b></div>`).join('');
       $('#out').innerHTML = (r.tables || []).map(table).join('');
     } finally { busy = false; }
@@ -59,7 +59,7 @@
 
   function renderList() {
     const src = $('#src').value;
-    $('#list').innerHTML = info.reports.filter((r) => (src === 'web' || src === 'backup' ? r.onWeb : !r.backupOnly)).map((r) => `<a href="#" data-k="${r.id}" class="${r.id === kind ? 'on' : ''}">${esc(r.name)}</a>`).join('') || '<p class="rj-hint">No report here for your role.</p>';
+    $('#list').innerHTML = info.reports.filter((r) => (src === 'web' ? r.onWeb : !r.backupOnly || (info.backup && src === 'backup'))).map((r) => `<a href="#" data-k="${r.id}" class="${r.id === kind ? 'on' : ''}">${esc(r.name)}</a>`).join('') || '<p class="rj-hint">No report here for your role.</p>';
   }
   function setDates(a, b) { $('#fd').value = ymd(a); $('#ft').value = '00:00'; $('#td').value = ymd(b); $('#tt').value = '23:59'; show(); }
 
@@ -70,7 +70,7 @@
   // the selected report must exist in the chosen source
   function pickKind() {
     const src = $('#src').value;
-    const ok = (r) => (src === 'web' || src === 'backup' ? r.onWeb : !r.backupOnly);
+    const ok = (r) => (src === 'web' ? r.onWeb : !r.backupOnly || (info.backup && src === 'backup'));
     if (!info.reports.some((r) => r.id === kind && ok(r))) { const first = info.reports.find(ok); if (first) kind = first.id; }
   }
   $('#today').onclick = () => { const d = new Date(); setDates(d, d); };

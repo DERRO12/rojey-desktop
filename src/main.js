@@ -14,10 +14,10 @@ const { Server } = require('./server');
 const { parsePosPage, mergeBootstrap, applyPull } = require('./pull');
 const { buildOrderJson, parseServerOrder } = require('./order');
 const { Updater } = require('./updater');
+const { Backup, isNetworkError } = require('./backup');
 const reports = require('./reports');
 const webreports = require('./webreports');
-let backup = { enabled: () => !!(store && store.cfg.backupUrl) };   // the backup website (2.7.3)
-let bsite = null;
+let backup = null;
 let updater = null;
 const { Printer } = require('./print');
 const calc = require('./ui/calc');
@@ -168,8 +168,9 @@ function usable(a) { return !!(a && a.creds && (!a.broken || Date.now() - a.brok
 function accountById(id) { const a = id && store.sec.accounts[id]; return a ? { id, ...a } : null; }
 
 async function ensureSession(account) {
-  const fresh = server.loggedIn.get(account.id);
-  if (fresh && Date.now() - fresh < 90 * 60 * 1000) return true;
+  // Every website sign-in writes a row in the website's login log (and closes the person's open one),
+  // so the till keeps using its session until the website itself says it has ended.
+  if (server.loggedIn.get(account.id)) return true;
   if (!usable(account)) return false;
   const r = await server.login(account.id, account.creds);
   if (!r.ok) { store.markBroken(account.id, true); return false; }
@@ -183,6 +184,7 @@ async function pullWith(accountId) {
   try {
     const page = await server.posPage(accountId, { counterId: store.cfg.counterId, autoRegister: store.cfg.autoOpenRegister });
     if (!page.ok) {
+      if (page.reason === 'login') return { ok: false, login: true, error: 'The website session ended' };
       const msg = page.reason === 'register' ? 'The register is closed on the website. Open it there, or turn on "Open the register by itself" in Settings.' : 'Could not open the POS on the website (' + page.reason + ')';
       state.lastPullError = msg; return { ok: false, error: msg };
     }
@@ -232,6 +234,12 @@ async function backgroundPull() {
   // The fresh website sign-in (so role changes show) happens in a separate cookie jar. Signing in again in the
   // jar that uploads orders cleared its cookies in the middle of uploads (2.6.0), so some orders failed and waited.
   let key = id;
+  if (!store.cfg.livePerms) {
+    // role changes apply at the next sign-in, as on the website, and the website's login log stays exact
+    const r = await pullWith(id).catch(() => ({ ok: false }));
+    if (r && r.ok === false && r.login && acc && acc.creds) { server.loggedIn.delete(id); if (await ensureSession(accountById(id))) await pullWith(id).catch(() => {}); }
+    return;
+  }
   if (acc && acc.creds && Date.now() - lastPermRefresh > PERM_REFRESH_MS) {
     lastPermRefresh = Date.now();
     const permKey = 'perm_' + id;
@@ -240,6 +248,24 @@ async function backgroundPull() {
   } else if (server.loggedIn.get('perm_' + id)) key = 'perm_' + id;
   if (!current) return;
   await pullWith(key).catch(() => {});
+}
+
+// Signing out on the till signs out on the website too (it closes the person's row in the website's login log),
+// but only once everything that person sold here is on the website: their uploads need that sign-in.
+const logoutWait = new Map();
+function websiteLogout(account, userId) {
+  clearTimeout(logoutWait.get(account));
+  const t0 = Date.now();
+  const tryNow = async () => {
+    logoutWait.delete(account);
+    if (current && current.account === account) return;           // signed in again: keep the session
+    const waiting = db.pendingSales(1000).some((p) => Number(p.user_id) === Number(userId)) || db.kitchenPending(1000).some((k) => Number((db.saleById(k.id) || {}).user_id) === Number(userId));
+    if ((waiting || !online || state.syncing) && Date.now() - t0 < 6 * 3600 * 1000) { logoutWait.set(account, setTimeout(tryNow, 15000)); return; }
+    if (!server.loggedIn.get(account)) return;
+    const r = await server.logoutWebsite(account).catch((e) => ({ ok: false, error: e.message }));
+    log('website sign-out for ' + ((store.sec.accounts[account] || {}).name || account) + ': ' + (r.ok ? 'done' : r.error));
+  };
+  logoutWait.set(account, setTimeout(tryNow, 3000));
 }
 
 // creds: { email, password } or { pin }
@@ -490,7 +516,7 @@ function kick() {
   kickTimer = setTimeout(() => {
     // a change while an upload run is busy: run again the moment it ends, not at the next tick
     if (state.syncing) state.again = true; else syncOnce().catch((e) => log('sync error ' + e.message));
-    if (bstate.running) bstate.again = true; else backupOnce().catch((e) => log('backup error ' + e.message));
+    if (bstate.running) bstate.again = true; else if (backup) backupOnce().catch((e) => log('backup error ' + e.message));
   }, 50);
 }
 
@@ -629,6 +655,42 @@ async function syncOnce(limit = 25) {
   }
 }
 
+// Proof, not trust: every few minutes the till asks the website which of the sales it uploaded in the last
+// 3 days the website really has (the same check the web POS makes for invoiced orders). Any the website does not
+// have (lost upload, deleted, "reset daily sales") goes up again by itself. The backup database is checked too.
+const VERIFY_MS = Number(process.env.ROJEY_VERIFY_MS) || 2 * 60 * 1000;
+let lastVerify = 0; let verifying = false;
+const reverified = new Map();
+async function verifyUploads(force) {
+  if (verifying || !online || (!force && Date.now() - lastVerify < VERIFY_MS)) return;
+  verifying = true; lastVerify = Date.now();
+  try {
+    const rows = db.syncedPaidSince(Date.now() - 3 * 86400000);
+    let again = 0;
+    for (let i = 0; i < rows.length; i += 100) {
+      const chunk = rows.slice(i, i + 100);
+      const r = await withAccount(current ? current.userId : chunk[0].user_id, (acc) => server.pullRunning(acc, [], chunk.map((x) => x.sale_no))).catch((e) => ({ state: 'error', text: e.message }));
+      if (r.state !== 'ok' || !r.json || !Array.isArray(r.json.already_invoiced_orders)) { log('upload check: the website did not answer (' + (r.text || r.state) + ')'); break; }
+      const have = new Set(r.json.already_invoiced_orders.filter(Boolean).map((o) => o.sale_no));
+      const lost = chunk.filter((x) => !have.has(x.sale_no) && Date.now() - (reverified.get(x.id) || 0) > 10 * 60 * 1000);
+      for (const x of lost) reverified.set(x.id, Date.now());
+      if (lost.length) { again += db.requeue(lost.map((x) => x.id)); log('upload check: the website does not have ' + lost.map((x) => x.sale_no).join(', ') + ': sending again'); }
+    }
+    if (again) kick();
+    if (backup && backup.enabled()) {
+      const done = rows.filter((x) => x.backup_ver === x.updated_at);
+      for (let i = 0; i < done.length; i += 200) {
+        const chunk = done.slice(i, i + 200);
+        const got = await backup.query('tbl_sales', "SELECT sale_no FROM tbl_sales WHERE del_status='Live' AND sale_no IN (?)", [chunk.map((x) => x.sale_no)]).catch(() => null);
+        if (!got) break;
+        const have = new Set(got.map((g) => g.sale_no));
+        const lost = chunk.filter((x) => !have.has(x.sale_no));
+        if (lost.length) { db.backupForget(lost.map((x) => x.id)); log('backup check: the backup does not have ' + lost.map((x) => x.sale_no).join(', ') + ': writing again'); kick(); }
+      }
+    }
+  } finally { verifying = false; }
+}
+
 // The sync button (everyone): wait for the upload already running, then send every waiting order,
 // run after run, until nothing is left or nothing more can go.
 async function syncAll() {
@@ -648,6 +710,7 @@ async function syncAll() {
   const t1 = Date.now();
   while (runningBusy && Date.now() - t1 < 15000) await new Promise((r) => setTimeout(r, 100));
   if (online && current && !runningBusy) { runningBusy = true; state.lastRunningPull = Date.now(); try { await pullRunningOrders(); } catch (e) { log('running pull failed: ' + e.message); } finally { runningBusy = false; } }
+  await verifyUploads(true).catch((e) => log('upload check failed: ' + e.message));
   log('sync button: ' + waiting() + ' waiting after the upload');
 }
 
@@ -729,7 +792,15 @@ async function pullRunningOrders() {
     if (l.kitchen_sync === 'pending' || l.kitchen_sync === 'cancel' || !l.server_hash) continue;
     if (!askedAs.has(Number(l.user_id))) continue;
     const n = (missing.get(l.sale_no) || 0) + 1; missing.set(l.sale_no, n);
-    if (n >= 3) { missing.delete(l.sale_no); db.closedElsewhere(l.sale_no); changed++; log('running order ' + l.sale_no + ' is no longer on the website: closed here'); }
+    if (n < 3) continue;
+    missing.delete(l.sale_no);
+    if (l.origin !== 'server') {
+      // this till's own order and the website has no sale for it: never drop it (that is how a sale gets lost).
+      // It stays here and goes to the website again; paying or cancelling it here closes it everywhere.
+      if (db.reshare(l.sale_no)) { log('running order ' + l.sale_no + ' was not on the website any more and is not paid there: kept here and sent again'); kick(); }
+      continue;
+    }
+    db.closedElsewhere(l.sale_no); changed++; log('running order ' + l.sale_no + ' from another till is no longer on the website: closed here');
   }
   if (changed) { log('running orders updated from the website: ' + changed); send('running-changed', { modified }); }
 }
@@ -809,7 +880,7 @@ function registerIpc() {
   h('app:state', () => ({ configured: !!store.cfg.baseUrl, hasData: db.hasMenu(), online, user: publicUser(), status: statusPayload(), settings: posSettings(), version: app.getVersion(),
     outletName: posSettings().outletName || '', accounts: Object.values(store.sec.accounts).map((a) => a.name).filter(Boolean) }));
   h('auth:login', (creds) => signIn(creds));
-  h('auth:logout', () => { log('signed out: ' + (current && current.name)); kick(); current = null; setImmediate(goHome); setTimeout(autoInstall, 3000); return { ok: true }; });
+  h('auth:logout', () => { log('signed out: ' + (current && current.name)); if (current) websiteLogout(current.account, current.userId); kick(); current = null; setImmediate(goHome); setTimeout(autoInstall, 3000); return { ok: true }; });
   h('nav', (where) => {
     if (where === 'setup') { if (store.cfg.baseUrl && db.hasMenu() && !(current && current.isAdmin)) throw new Error('Only an admin can open Settings'); win.loadFile(ui('setup.html')); }
     else if (where === 'sales') { needAdmin(); win.loadFile(ui('sales.html')); }
@@ -894,6 +965,19 @@ function registerIpc() {
   h('pos:printBill', (id) => { needUser(); need('bill', 'print bills'); const sale = db.saleById(id); if (!sale) throw new Error('Order not found'); printer.receipt({ ...withCustomer(sale), user_name: sale.sync_status === 'running' ? current.name : sale.user_name }, posSettings(), { bill: true }); return { ok: true }; });
   h('sales:list', (f) => { needAdmin(); return db.listSales(f || {}); });
   h('sync:now', async () => { needUser(); await Promise.all([syncAll(), backupAll().catch((e) => log('backup error ' + e.message))]); return statusPayload(); });
+  // backup server (admin)
+  h('backup:get', () => { needAdmin(); return { cfg: publicBackupCfg(), status: statusPayload().backup }; });
+  h('backup:test', async (input) => { needAdmin(); return backup.test(mergeBackupCfg({ ...input, enabled: true })); });
+  h('backup:save', async (input) => {
+    needAdmin();
+    const c = mergeBackupCfg(input || {});
+    if (c.enabled && (!c.dbName || !c.dbUser)) throw new Error('Type the database name and user');
+    store.sec.backup = c; store.saveSecure(); applyBackupCfg(); bstate.retryAt = 0; bstate.lastError = '';
+    log('backup server ' + (c.enabled ? 'on: ' + (c.sshHost ? c.sshUser + '@' + c.sshHost + ':' + c.sshPort + ' -> ' : '') + c.dbName : 'off'));
+    setTimeout(() => backupOnce().catch(() => {}), 50);
+    return { ok: true, cfg: publicBackupCfg() };
+  });
+  h('reports:backup', async (kind, f) => { needAdmin(); return backupReport(kind, f || {}); });
   // website-style reports: admins see everything; anyone else only their own sales
   h('reports:list', () => {
     needUser();
@@ -919,7 +1003,7 @@ function registerIpc() {
   h('setup:save', async (cfg) => {
     if (store.cfg.baseUrl && db.hasMenu() && !(current && current.isAdmin)) throw new Error('Only an admin can change Settings');
     const patch = {};
-    for (const k of ['backupUrl', 'receiptPrinter', 'kitchenPrinter', 'kitchenPrinters', 'paperWidth', 'autoPrintReceipt', 'kotCopies', 'receiptCopies', 'keepSyncedDays', 'autoOpenRegister', 'counterId', 'startFullscreen', 'taxesOn', 'taxNames', 'autoUpdate']) if (cfg[k] !== undefined) patch[k] = cfg[k];
+    for (const k of ['receiptPrinter', 'kitchenPrinter', 'kitchenPrinters', 'paperWidth', 'autoPrintReceipt', 'kotCopies', 'receiptCopies', 'keepSyncedDays', 'autoOpenRegister', 'counterId', 'startFullscreen', 'taxesOn', 'taxNames', 'autoUpdate']) if (cfg[k] !== undefined) patch[k] = cfg[k];
     if (cfg.baseUrl !== undefined) {
       const base = normalizeBaseUrl(cfg.baseUrl);
       if (!base) throw new Error('Type the website address');
@@ -929,13 +1013,6 @@ function registerIpc() {
         server.loggedIn.clear();
         online = false;
       }
-    }
-    if (patch.backupUrl !== undefined) {
-      const b = String(patch.backupUrl || '').trim() ? normalizeBaseUrl(patch.backupUrl) : '';
-      if (String(patch.backupUrl || '').trim() && !b) throw new Error('The backup website address is not right');
-      if (b && b === (patch.baseUrl || store.cfg.baseUrl)) throw new Error('The backup website must be a different site from the main website');
-      if (b !== (store.cfg.backupUrl || '')) { log('backup website ' + (b ? 'set to ' + b : 'turned off')); bsite.loggedIn.clear(); bstate.retryAt = 0; bstate.lastError = ''; bstate.ok = null; }
-      patch.backupUrl = b;
     }
     patch.keepSyncedDays = Math.max(0, Math.min(60, Number(patch.keepSyncedDays != null ? patch.keepSyncedDays : store.cfg.keepSyncedDays) || 0));
     store.saveConfig(patch);
@@ -990,7 +1067,9 @@ let installWait = null;
 async function autoInstall() {
   clearTimeout(installWait); installWait = null;
   if (!updater || !updater.canInstall() || store.cfg.autoUpdate === false) return;
-  if (state.syncing) { installWait = setTimeout(autoInstall, 5000); return; }
+  // never in the middle of anything: every order must be on the website (and in the backup) first
+  const waitingNow = db.syncCounts().pending + db.kitchenPending(1000).length + db.legacyPending().length + (backup && backup.enabled() && bstate.ok !== false ? db.backupCount() : 0);
+  if (state.syncing || bstate.running || (waitingNow && online)) { installWait = setTimeout(autoInstall, 5000); return; }
   if (!current) { updater.install(true, 'nobody signed in'); return; }
   let idle = false;
   try { idle = !!(win && !win.isDestroyed() && await win.webContents.executeJavaScript('typeof window.__rjIdle === "function" ? window.__rjIdle() : false', true)); } catch { idle = false; }
@@ -1070,105 +1149,41 @@ async function printerStatus() {
 
 // sales from every till, as the website has them, plus this till's sales that have not reached it yet
 // ---------------------------------------------------------------------------------------------
-// backup website (2.7.3): a second copy of the same website (for example posbackup.gokatale.tech) that gets
-// every order change too, through the same website calls the till uses for the main website, with the same
-// sign-ins. It has its own queue and retries, so a slow or missing backup never holds up the main website,
-// and the main website never holds up the backup. Settings, menu, users and permissions come from the main website.
-const BACKUP_PARALLEL = Number(process.env.ROJEY_BACKUP_PARALLEL) || 4;
+// backup server (2.7): every paid sale also goes into the backup database. It has its own queue and
+// retries, so a slow or missing backup never holds up the website, and the website never holds up the backup.
 const bstate = { running: false, started: 0, ok: null, lastError: '', lastAt: 0, retryAt: 0 };
-const bLogins = new Map();     // one sign-in at a time per account, shared by the parallel senders
-async function bSession(acc) {
-  const key = 'bk_' + acc.id;
-  const fresh = bsite.loggedIn.get(key);
-  if (fresh && Date.now() - fresh < 90 * 60 * 1000) return key;
-  if (!acc.creds) return null;
-  if (!bLogins.has(key)) bLogins.set(key, bsite.login(key, acc.creds).catch(() => ({ ok: false })).finally(() => setTimeout(() => bLogins.delete(key), 0)));
-  const r = await bLogins.get(key);
-  return r.ok ? key : null;
-}
-// the seller's own sign-in first (the website records the signed-in person), then any other saved one
-async function withBackupAccount(userId, fn) {
-  const list = []; const owner = store.accountForUser(userId);
-  if (owner) list.push(owner);
-  if (current) list.push(accountById(current.account));
-  for (const [id, a] of Object.entries(store.sec.accounts).sort((x, y) => (y[1].savedAt || 0) - (x[1].savedAt || 0))) list.push({ id, ...a });
-  const tried = new Set(); let problem = '';
-  for (const acc of list) {
-    if (!acc || !acc.id || tried.has(acc.id) || !acc.creds) continue;
-    tried.add(acc.id);
-    let key = await bSession(acc);
-    if (!key) { problem = problem || 'sign-in failed on the backup website'; continue; }
-    for (let attempt = 0; attempt < 3; attempt++) {
-      const r = await fn(key);
-      if (r.state === 'login') { bsite.loggedIn.delete(key); key = await bSession(acc); if (!key) break; continue; }
-      if (r.state === 'register') { await bsite.openRegister(key, null, store.cfg.counterId).catch(() => {}); continue; }
-      if (r.state === 'ok' || r.network) return r;
-      problem = r.text || r.state; break;
-    }
-  }
-  const reachable = await bsite.ping(6000).catch(() => false);
-  return { state: 'error', text: reachable ? (problem || 'no saved sign-in works on the backup website') : 'the backup website did not answer', network: !reachable };
-}
-// the order as the backup website knows it: a customer added here may have another number there
-function forBackup(json) {
-  try {
-    const o = JSON.parse(json);
-    const c = Number(o.customer_id) > 0 ? db.customer(Number(o.customer_id)) : null;
-    if (c && c.backup_id) o.customer_id = String(c.backup_id);
-    return JSON.stringify(o);
-  } catch { return json; }
+function backupCfg() { return store.sec.backup || null; }
+function applyBackupCfg() { backup.configure(backupCfg()); }
+function backupMeta(sale) {
+  const s = posSettings();
+  const u = sale.user_id ? db.user(sale.user_id) : null;
+  return { user_id: Number(sale.user_id) || null, designation: u ? u.designation : '', outlet_id: s.outletId || sale.outlet_id || 1, company_id: s.companyId || sale.company_id || 1, counter_id: store.cfg.counterId || sale.counter_id || '', pre_or_post_payment: s.preOrPostPayment || s.pre_or_post_payment || 2 };
 }
 async function backupOnce(limit = 25) {
-  if (!backup.enabled()) return;
+  if (!backup || !backup.enabled()) return;
   if (bstate.running && Date.now() - bstate.started < SYNC_STUCK_MS) return;
   if (Date.now() < bstate.retryAt) return;
   bstate.running = true; bstate.started = Date.now();
   let sent = 0;
-  const net = (r) => { if (r.network) { bstate.ok = false; bstate.retryAt = Date.now() + 15000; return true; } return false; };
   try {
     const s = posSettings();
-    // customers added or changed here (once the main website gave them their number)
-    for (const c of db.backupCustomers()) {
-      const r = await withBackupAccount(current ? current.userId : null, (key) => bsite.saveCustomer(key, { ...c, id: c.bk_pending === 2 ? (c.backup_id || 0) : (c.backup_id || c.id) }))
-        .catch((e) => ({ state: 'error', text: e.message, network: true }));
-      const id = r.state === 'ok' && r.json && Number(r.json.customer_id);
-      if (id) db.backupCustomerDone(c.id, id);
-      else { log('backup website: customer ' + c.name + ' failed: ' + (r.text || r.state)); if (net(r)) return sent; }
-    }
-    // several at once (each order on its own), so a slow backup website still keeps up
-    const queue = db.backupPending(limit); let stop = false;
-    const one = async (p) => {
+    for (const p of db.backupPending(limit)) {
       const sale = db.saleById(p.id);
-      if (!sale) return;
-      if (Number(sale.customer_id) < 0) return;     // its new customer is not on the website yet
-      const cust = Number(sale.customer_id) > 1 ? db.customer(Number(sale.customer_id)) : null;
-      if (cust && cust.bk_pending === 2) return;   // nor on the backup website
-      let r;
-      if (sale.sync_status === 'running') {
-        const json = forBackup(buildOrderJson(sale, s, { running: true }));
-        r = await withBackupAccount(sale.user_id, (key) => bsite.kitchenPush(key, json)).catch((e) => ({ state: 'error', text: e.message, network: true }));
-      } else if (sale.sync_status === 'cancelled') {
-        if (sale.kitchen_sync === 'delete' || /split/i.test(String(sale.del_status || ''))) r = await withBackupAccount(sale.user_id, (key) => bsite.mergeDelete(key, sale.sale_no)).catch((e) => ({ state: 'error', text: e.message, network: true }));
-        else if (/closed elsewhere/i.test(String(sale.del_status || ''))) r = { state: 'ok' };
-        else { const json = forBackup(buildOrderJson(sale, s, { running: true })); r = await withBackupAccount(sale.user_id, (key) => bsite.kitchenCancel(key, json)).catch((e) => ({ state: 'error', text: e.message, network: true })); }
-      } else {
-        const json = forBackup(buildOrderJson(sale, s));
-        r = await withBackupAccount(sale.user_id, async (key) => {
-          const x = await bsite.push(key, json, sale.id);
-          return x === 'ok' ? { state: 'ok' } : x === 'login' || x === 'register' ? { state: x } : { state: 'error', text: x.replace(/^error:/, '') };
-        }).catch((e) => ({ state: 'error', text: e.message, network: true }));
-      }
-      if (r.state === 'ok') {
+      if (!sale) continue;
+      if (Number(sale.customer_id) < 0) continue;     // its new customer is not on the website yet
+      try {
+        if (sale.sync_status === 'running') await backup.pushRunning(buildOrderJson(sale, s, { running: true }), backupMeta(sale));
+        else if (sale.sync_status === 'cancelled') await backup.cancelRunning(sale.sale_no, backupMeta(sale));
+        else await backup.pushSale(buildOrderJson(sale, s), backupMeta(sale));
         db.backupDone(sale.id, sale.updated_at); sent++;
         bstate.ok = true; bstate.lastError = ''; bstate.lastAt = Date.now();
-      } else {
-        db.backupFailed(sale.id, r.text); bstate.lastError = sale.sale_no + ': ' + r.text; log('backup website failed ' + bstate.lastError);
-        if (r.network && !(await bsite.ping(6000).catch(() => false))) { net({ network: true }); stop = true; }
+      } catch (e) {
+        const msg = e.message || String(e);
+        db.backupFailed(sale.id, msg); bstate.lastError = sale.sale_no + ': ' + msg; log('backup failed ' + bstate.lastError);
+        if (isNetworkError(e)) { bstate.ok = false; backup.close(); bstate.retryAt = Date.now() + 15000; break; }
       }
-        };
-    const workers = Array.from({ length: Math.min(BACKUP_PARALLEL, queue.length) }, async () => { while (queue.length && !stop) await one(queue.shift()); });
-    await Promise.all(workers);
-    if (sent) { log('backup website: ' + sent + ' order change(s) sent'); pushStatus(); }
+    }
+    if (sent) { log('backup: ' + sent + ' sale(s) written'); pushStatus(); }
   } finally {
     bstate.running = false;
     if (bstate.again && Date.now() >= bstate.retryAt) { bstate.again = false; setTimeout(() => backupOnce().catch((e) => log('backup error ' + e.message)), 0); }
@@ -1176,11 +1191,24 @@ async function backupOnce(limit = 25) {
   return sent;
 }
 async function backupAll() {
-  if (!backup.enabled()) return;
+  if (!backup || !backup.enabled()) return;
   const t0 = Date.now();
   while (bstate.running && Date.now() - t0 < 60000) await new Promise((r) => setTimeout(r, 250));
   bstate.retryAt = 0;
   for (let i = 0; i < 50; i++) { const before = db.backupCount(); if (!before) break; await backupOnce(200); if (db.backupCount() >= before) break; }
+}
+function publicBackupCfg() {
+  const c = backupCfg() || {};
+  return { enabled: !!c.enabled, sshHost: c.sshHost || '', sshPort: c.sshPort || 22, sshUser: c.sshUser || '', hasSshPassword: !!c.sshPassword, dbHost: c.dbHost || '127.0.0.1', dbPort: c.dbPort || 3306, dbName: c.dbName || '', dbUser: c.dbUser || '', hasDbPassword: !!c.dbPassword };
+}
+function mergeBackupCfg(input) {
+  const old = backupCfg() || {};
+  const c = {
+    enabled: !!input.enabled, sshHost: String(input.sshHost || '').trim(), sshPort: Number(input.sshPort) || 22, sshUser: String(input.sshUser || '').trim(),
+    sshPassword: input.sshPassword ? String(input.sshPassword) : old.sshPassword || '', dbHost: String(input.dbHost || '127.0.0.1').trim(), dbPort: Number(input.dbPort) || 3306,
+    dbName: String(input.dbName || '').trim(), dbUser: String(input.dbUser || '').trim(), dbPassword: input.dbPassword ? String(input.dbPassword) : old.dbPassword || '',
+  };
+  return c;
 }
 
 // Which reports the signed-in person may open is exactly their role on the website (tbl_role_access, sent to the
@@ -1206,68 +1234,76 @@ async function runReport(kind, f, source) {
   if (!scope) return { ok: false, error: isWaiter() ? 'Waiters cannot open reports' : 'Your role on the website does not allow this report. Ask an admin to give your role this permission on the website.' };
   f = { ...f, outletId: posSettings().outletId || null };
   if (scope === 'mine') { f.userId = current.userId; f.waiterId = null; }     // only the sales they invoiced
-  if (source === 'web' || source === 'backup') {
-    const r = await webReport(kind, f, source === 'backup');
-    if (r.ok || def.backupOnly) return r;
-    // that website did not answer: the other website, then this computer
-    if (r.unreachable) {
-      const other = (source === 'backup' ? !!store.cfg.baseUrl : backup.enabled()) ? await webReport(kind, f, source !== 'backup') : null;
-      if (other && other.ok) return { ...other, note: 'The ' + (source === 'backup' ? 'backup' : 'main') + ' website did not answer, so this is from the ' + (source === 'backup' ? 'main' : 'backup') + ' website. ' + (other.note || '') };
-      const loc = await runReport(kind, f, 'local');
-      if (loc.ok) return { ...loc, note: 'The website did not answer, so this is from this computer only. ' + (loc.note || '') };
-    }
-    return r;
-  }
+  if (source === 'web') return webReport(kind, f);
+  const useBackup = source !== 'local' && backup && backup.enabled();
   try {
-    const r = await reports.run(kind, f, { dialect: 'sqlite', q: async (sql, args) => db.db.prepare(sql).all(...args), has: async (t) => !!db.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(t) });
-    return { ...r, source: 'local', at: Date.now(), note: [r.note, 'From this computer only (its own sales, kept ' + store.cfg.keepSyncedDays + ' days).'].filter(Boolean).join(' ') };
+    let r;
+    if (useBackup) {
+      r = await reports.run(kind, f, { dialect: 'mysql', q: (sql, args) => backup.query(null, sql, args), has: (t) => backup.has(t) });
+    } else {
+      r = await reports.run(kind, f, { dialect: 'sqlite', q: async (sql, args) => db.db.prepare(sql).all(...args), has: async (t) => !!db.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(t) });
+    }
+    const waiting = useBackup ? db.backupCount() : 0;
+    return { ...r, source: useBackup ? 'backup' : 'local', waiting, at: Date.now(),
+      note: [r.note, useBackup && waiting ? waiting + ' sale(s) on this till are still on their way to the backup.' : '', !useBackup ? 'From this computer only (its own sales, kept ' + store.cfg.keepSyncedDays + ' days).' : ''].filter(Boolean).join(' ') };
   } catch (e) {
-    return { ok: false, error: e.message };
+    if (useBackup && isNetworkError(e)) {
+      backup.close();
+      // backup server not reachable: the website, then this computer
+      if (!f._fallback) {
+        const viaWeb = online && webreports.WEB[kind] ? await webReport(kind, f) : null;
+        if (viaWeb && viaWeb.ok) return { ...viaWeb, note: 'The backup server did not answer, so this is from the website. ' + (viaWeb.note || '') };
+        if (!def.backupOnly) { const loc = await runReport(kind, { ...f, _fallback: true }, 'local'); if (loc.ok) return { ...loc, note: 'The backup server did not answer, so this is from this computer only. ' + (loc.note || '') }; }
+      }
+    }
+    return { ok: false, error: (useBackup ? 'Backup server: ' : '') + e.message };
   }
 }
 
-// the website's own report page, read with this person's sign-in (the website applies its own permissions);
-// onBackup: the backup website instead of the main one
-async function webReport(kind, f, onBackup) {
-  const site = onBackup ? bsite : server;
-  if (onBackup && !backup.enabled()) return { ok: false, error: 'Set the backup website in Settings first' };
-  if (!onBackup && !online) return { ok: false, unreachable: true, error: 'No internet: the website reports need the website.' };
+// the website's own report page, read with this person's website sign-in (the website applies its own permissions)
+async function webReport(kind, f) {
+  if (!online) return { ok: false, error: 'No internet: the website reports need the website. Read from the backup server or this computer.' };
   const id = current.account; const acc = store.sec.accounts[id];
-  const keys = onBackup ? ['bk_' + id] : [server.loggedIn.get('perm_' + id) ? 'perm_' + id : null, id].filter(Boolean);
+  const keys = [server.loggedIn.get('perm_' + id) ? 'perm_' + id : null, id].filter(Boolean);
   const fetchPage = async (method, form) => {
     let r = { state: 'login' };
     for (const key of keys) {
-      if (onBackup && !site.loggedIn.get(key) && acc && acc.creds) await site.login(key, acc.creds).catch(() => {});
-      r = await site.reportPage(key, method, form);
-      if (r.state === 'login' && acc && acc.creds) { const l = await site.login(key, acc.creds).catch(() => ({ ok: false })); if (l.ok) r = await site.reportPage(key, method, form); }
-      if (r.state === 'outlet') { await site.posPage(key, { outletId: posSettings().outletId, counterId: store.cfg.counterId, autoRegister: false }).catch(() => {}); r = await site.reportPage(key, method, form); }
+      r = await server.reportPage(key, method, form);
+      if (r.state === 'login' && acc && acc.creds) { const l = await server.login(key, acc.creds).catch(() => ({ ok: false })); if (l.ok) r = await server.reportPage(key, method, form); }
+      if (r.state === 'outlet') { await server.posPage(key, { outletId: posSettings().outletId, counterId: store.cfg.counterId, autoRegister: false }).catch(() => {}); r = await server.reportPage(key, method, form); }
       if (r.state === 'ok' || r.state === 'denied') break;
     }
     return r;
   };
-  const where = onBackup ? 'Backup website' : 'Website';
   try {
     const r = await webreports.run(kind, f, fetchPage);
-    return { ...r, source: onBackup ? 'backup' : 'web', at: Date.now(), note: r.ok ? (onBackup ? 'Read from the backup website' + (db.backupCount() ? ' (' + db.backupCount() + ' order change(s) from this till still on their way there)' : '') + '. ' : '') + (r.note || '') : r.note };
-  } catch (e) { return { ok: false, unreachable: true, error: where + ': ' + e.message }; }
+    return { ...r, source: 'web', at: Date.now() };
+  } catch (e) { return { ok: false, error: 'Website: ' + e.message }; }
 }
 
+// reports from the backup database, with the names this till knows
+async function backupReport(kind, f) {
+  if (!backup.enabled()) return { ok: false, error: 'Turn on the backup server in Settings first' };
+  try {
+    const name = (id) => { const u = id ? db.user(id) : null; return u ? u.full_name : (id ? '#' + id : ''); };
+    const r = await backup.report(kind, { ...f, outletId: f.outletId || posSettings().outletId || null });
+    if (kind === 'sales') {
+      const cust = (id) => { if (!id || String(id) === '1') return 'Walk-in Customer'; const row = db.all('tbl_customers', 'id=' + Number(id))[0]; return row ? row.name : '#' + id; };
+      return { ok: true, rows: r.map((x) => ({ ...x, user: name(x.user_id), waiter: name(x.waiter_id), customer: cust(x.customer_id) })), at: Date.now() };
+    }
+    if (kind === 'people') { for (const x of r.totals) x.name = name(x.k); for (const x of r.pays) x.name = name(x.k); }
+    return { ok: true, ...(Array.isArray(r) ? { rows: r } : r), at: Date.now() };
+  } catch (e) {
+    if (isNetworkError(e)) backup.close();
+    return { ok: false, error: 'Backup server: ' + e.message };
+  }
+}
 
 async function webSales(f) {
   const local = db.listSales({ from: f.from, to: f.to, status: 'pending', userId: f.userId || undefined });
   let web = []; let error = '';
-  const q = { user_id: f.userId || '', from_datetime: f.from || '', to_datetime: f.to || '', length: 2000 };
-  if (f.site === 'backup') {
-    if (!backup.enabled()) return { rows: [], error: 'Set the backup website in Settings first', at: Date.now() };
-    const r = await withBackupAccount(current.userId, (key) => bsite.salesList(key, q)).catch((e) => ({ state: 'error', text: e.message }));
-    if (r.state === 'ok' && r.json && Array.isArray(r.json.data)) web = r.json.data.map(parseWebSaleRow).filter(Boolean).map((x) => ({ ...x, where: 'Backup website' }));
-    else error = 'Backup website: ' + (r.text || 'it did not send the sales list');
-    const seen = new Set(web.map((w) => w.sale_no));
-    const waiting = db.listSales({ from: f.from, to: f.to, userId: f.userId || undefined }).filter((l) => l.order_status === 3 && !seen.has(l.sale_no) && l.backup_ver !== l.updated_at);
-    return { rows: [...waiting.map((l) => ({ sale_no: l.sale_no, date_time: l.date_time, type: l.order_type, customer: l.customer_name, total: l.total_payable, payments: '', user: l.user_name, where: 'This till, on its way to the backup' })), ...web], error, at: Date.now() };
-  }
   if (online && store.cfg.baseUrl) {
-    const r = await withAccount(current.userId, (acc) => server.salesList(acc, q))
+    const r = await withAccount(current.userId, (acc) => server.salesList(acc, { user_id: f.userId || '', from_datetime: f.from || '', to_datetime: f.to || '', length: 2000 }))
       .catch((e) => ({ state: 'error', text: e.message }));
     if (r.state === 'ok' && r.json && Array.isArray(r.json.data)) web = r.json.data.map(parseWebSaleRow).filter(Boolean);
     else error = r.text || 'The website did not send the sales list';
@@ -1290,8 +1326,7 @@ app.whenReady().then(() => {
   store = new Store(dir, safeStorage);
   db = new Db(path.join(dir, 'rojey-pos.db'));
   server = new Server(() => store.cfg.baseUrl, log);
-  bsite = new Server(() => store.cfg.backupUrl || '', log);
-  if (store.sec.backup) { delete store.sec.backup; store.saveSecure(); log('the old backup server settings (2.7.0) were removed; 2.7.3 uses a backup website'); }
+  backup = new Backup(log); applyBackupCfg();
   printer = new Printer(() => store.cfg, log, (e) => send('print-error', e));
   printer.onKot = (k) => db.saveKot({ ...k, userName: current ? current.name : '' });
   updater = new Updater({ app, getCfg: () => store.cfg, log, onState: (st) => { send('update', st); if (st.status === 'ready') setTimeout(autoInstall, 5000); } });
@@ -1308,6 +1343,7 @@ app.whenReady().then(() => {
   // changes made on the website (menu, prices, tables, users, permissions) arrive by themselves
   setInterval(() => { if (current && online && Date.now() - db.get('last_pull', 0) > MASTER_PULL_MS - 1000) backgroundPull(); }, Math.min(MASTER_PULL_MS, 30000));
   setInterval(runningTick, 500);
+  setInterval(() => { if (!state.syncing) verifyUploads().catch((e) => log('upload check failed: ' + e.message)); }, 10000);
   setInterval(pushStatus, 5000);
 });
 
