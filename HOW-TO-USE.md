@@ -95,7 +95,7 @@ Every sale and running order also goes **straight into the backup database** on 
 Set it up once on **each** till: **Settings > 6. Backup server**. Type the values the VPS setup script printed (`deploy/setup-db-sync-user.sh`):
 
 1. Tick **Send every sale to the backup server too**.
-2. SSH address `93.127.133.65`, SSH port `22`, tunnel user `rojeyapp` and its tunnel password. **Never the server's administrator password.**
+2. SSH address `93.127.133.65`, SSH port `10087` (port 22 is closed from outside), tunnel user `rojeyapp` and its tunnel password. **Never the server's administrator password.**
 3. Database address `127.0.0.1`, port `3306`, database name (`arua` for the arua till, `rojey_backup` for the pos till), database user `rojey_backup` and its password.
 4. Press **Test connection**. It says how many tables and sales it found, or exactly what is wrong.
 5. Press **Save backup server**. Sales already on the till are copied first, then every new sale within seconds.

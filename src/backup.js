@@ -57,7 +57,7 @@ class Backup {
         const timer = setTimeout(() => { reject(new Error('SSH did not answer')); try { ssh.end(); } catch { /* */ } }, timeout);
         ssh.once('ready', () => { clearTimeout(timer); resolve(); });
         ssh.once('error', (e) => { clearTimeout(timer); reject(new Error('SSH: ' + (e.level === 'client-authentication' ? 'wrong tunnel user or password' : e.message))); });
-        ssh.connect({ host: cfg.sshHost, port: Number(cfg.sshPort) || 22, username: cfg.sshUser, password: cfg.sshPassword, readyTimeout: timeout, keepaliveInterval: 20000, keepaliveCountMax: 3 });
+        ssh.connect({ host: cfg.sshHost, port: Number(cfg.sshPort) || 10087, username: cfg.sshUser, password: cfg.sshPassword, readyTimeout: timeout, keepaliveInterval: 20000, keepaliveCountMax: 3 });
       });
       ssh.on('error', (e) => { this.log('backup SSH: ' + e.message); if (this.ssh === ssh) this.close(); });
       ssh.on('close', () => { if (this.ssh === ssh) this.close(); });
