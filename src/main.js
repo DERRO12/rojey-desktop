@@ -1066,7 +1066,7 @@ app.on('before-quit', () => { try { if (updater && updater.canInstall()) updater
 let installWait = null;
 async function autoInstall() {
   clearTimeout(installWait); installWait = null;
-  if (!updater || !updater.canInstall() || store.cfg.autoUpdate === false) return;
+  if (!updater || !updater.canInstall() || (store.cfg.autoUpdate === false && !updater.state.mandatory)) return;
   // never in the middle of anything: every order must be on the website (and in the backup) first
   const waitingNow = db.syncCounts().pending + db.kitchenPending(1000).length + db.legacyPending().length + (backup && backup.enabled() && bstate.ok !== false ? db.backupCount() : 0);
   if (state.syncing || bstate.running || (waitingNow && online)) { installWait = setTimeout(autoInstall, 5000); return; }

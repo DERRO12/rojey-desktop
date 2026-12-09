@@ -1,7 +1,7 @@
-// Automatic updates from GitHub releases (github.com/DERRO12/rojey-desktop).
-// The newest release's RojeyPOS-Setup-<version>.exe is downloaded in the background and checked
-// (size and sha256). An admin installs it with one click: the installer runs silently, keeps all
-// data (it lives in %APPDATA%\Rojey POS) and opens the app again.
+// Automatic updates. First asks the Gokatale POS website (<website>/api/v1/app/update), which can roll a
+// version out in stages or require it; if the website has no update service, the newest GitHub release
+// (github.com/DERRO12/rojey-desktop) is used. The Setup .exe is downloaded in the background and checked
+// (size and sha256), then installed silently when the till is idle, keeping all data (%APPDATA%\Rojey POS).
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
@@ -30,28 +30,65 @@ class Updater {
 
   set(patch) { this.state = { ...this.state, ...patch }; this.onState(this.state); }
 
+  // A stable id for this till, so a staged rollout on the server always places it in the same group.
+  deviceId() {
+    const f = path.join(this.app.getPath('userData'), 'device-id');
+    try { const v = fs.readFileSync(f, 'utf8').trim(); if (v) return v; } catch { /* */ }
+    const v = crypto.randomBytes(16).toString('hex');
+    try { fs.writeFileSync(f, v); } catch { /* */ }
+    return v;
+  }
+
+  // Gokatale POS server: <website>/api/v1/app/update. Returns a release, false (server answered: nothing
+  // for this till), or null (the website has no update service, e.g. an older Restora site).
+  async fromServer() {
+    const base = String(this.getCfg().baseUrl || '').replace(/\/+$/, '');
+    if (!base || process.env.ROJEY_UPDATE_API) return null;
+    const q = new URLSearchParams({ platform: 'windows', version: this.app.getVersion(), device_id: this.deviceId(), channel: this.getCfg().updateChannel === 'beta' ? 'beta' : 'stable' });
+    let res;
+    try { res = await net.fetch(`${base}/api/v1/app/update?${q}`, { headers: { 'User-Agent': 'RojeyPOS', Accept: 'application/json' } }); } catch { return null; }
+    if (!res.ok) return null;
+    let j; try { j = await res.json(); } catch { return null; }
+    if (!j || j.ok !== true) return null;
+    if (!j.latest) return null;              // no release on the website yet: use GitHub
+    if (!j.update_available) return false;
+    const l = j.latest;
+    let name = ''; try { name = path.basename(new URL(l.download_url).pathname); } catch { /* */ }
+    if (!/\.exe$/i.test(name)) name = `RojeyPOS-Setup-${l.version}.exe`;
+    return { source: 'server', version: String(l.version).replace(/^v/i, ''), url: l.download_url, name, size: Number(l.size) || 0, sha: String(l.sha256 || '').toLowerCase(), notes: String(l.notes || ''), mandatory: !!j.mandatory };
+  }
+
+  async fromGitHub() {
+    const res = await net.fetch(this.api(), { headers: { 'User-Agent': 'RojeyPOS', Accept: 'application/vnd.github+json' } });
+    if (res.status === 404) return false;   // no release yet
+    if (!res.ok) throw new Error('GitHub answered ' + res.status);
+    const rel = await res.json();
+    const version = String(rel.tag_name || rel.name || '').replace(/^v/i, '');
+    if (!version || !newer(version, this.app.getVersion())) return false;
+    const asset = (rel.assets || []).find((a) => /^RojeyPOS-Setup-.*\.exe$/i.test(a.name));
+    if (!asset) throw new Error('release ' + version + ' has no Setup .exe');
+    const sha = (/sha256:([0-9a-f]{64})/i.exec(asset.digest || '') || /sha256[:\s]+([0-9a-f]{64})/i.exec(rel.body || '') || [])[1] || '';
+    return { source: 'github', version, url: asset.browser_download_url, name: asset.name, size: Number(asset.size) || 0, sha: sha.toLowerCase(), notes: String(rel.body || ''), mandatory: false };
+  }
+
   async check() {
     if (this.busy) return this.state;
-    if (this.getCfg().autoUpdate === false && !this.forced) return this.state;
     this.busy = true;
     try {
       if (this.state.status !== 'ready') this.set({ status: 'checking', error: '' });
-      const res = await net.fetch(this.api(), { headers: { 'User-Agent': 'RojeyPOS', Accept: 'application/vnd.github+json' } });
-      if (res.status === 404) { this.set({ status: 'idle', checkedAt: Date.now(), error: '' }); return this.state; }   // no release yet
-      if (!res.ok) throw new Error('GitHub answered ' + res.status);
-      const rel = await res.json();
-      const version = String(rel.tag_name || rel.name || '').replace(/^v/i, '');
-      if (!version || !newer(version, this.app.getVersion())) { this.set({ status: this.state.status === 'ready' ? 'ready' : 'uptodate', checkedAt: Date.now() }); return this.state; }
-      const asset = (rel.assets || []).find((a) => /^RojeyPOS-Setup-.*\.exe$/i.test(a.name));
-      if (!asset) throw new Error('release ' + version + ' has no Setup .exe');
-      const file = path.join(this.dir, asset.name);
-      if (this.state.status === 'ready' && this.state.version === version && fs.existsSync(file)) return this.state;
-      const sha = (/sha256:([0-9a-f]{64})/i.exec(asset.digest || '') || /sha256[:\s]+([0-9a-f]{64})/i.exec(rel.body || '') || [])[1] || '';
-      this.set({ status: 'downloading', version, notes: String(rel.body || '').slice(0, 2000), progress: 0 });
-      await this.download(asset.browser_download_url, file, Number(asset.size) || 0, sha.toLowerCase());
+      // The Gokatale server decides first (rollout, forced updates); GitHub is the fallback.
+      let rel = await this.fromServer();
+      if (rel === null) rel = await this.fromGitHub();
+      // Updates can be switched off in Settings, except one the server marks as required.
+      if (rel && this.getCfg().autoUpdate === false && !this.forced && !rel.mandatory) rel = false;
+      if (!rel || !newer(rel.version, this.app.getVersion())) { this.set({ status: this.state.status === 'ready' ? 'ready' : 'uptodate', checkedAt: Date.now() }); return this.state; }
+      const file = path.join(this.dir, rel.name);
+      if (this.state.status === 'ready' && this.state.version === rel.version && fs.existsSync(file)) return this.state;
+      this.set({ status: 'downloading', version: rel.version, notes: rel.notes.slice(0, 2000), mandatory: rel.mandatory, source: rel.source, progress: 0 });
+      await this.download(rel.url, file, rel.size, rel.sha);
       this.file = file;
       this.set({ status: 'ready', progress: 100, checkedAt: Date.now() });
-      this.log('update ' + version + ' downloaded and checked');
+      this.log('update ' + rel.version + ' (' + rel.source + (rel.mandatory ? ', required' : '') + ') downloaded and checked');
     } catch (e) {
       this.log('update check failed: ' + e.message);
       this.set({ status: this.state.status === 'ready' ? 'ready' : 'error', error: e.message, checkedAt: Date.now() });
