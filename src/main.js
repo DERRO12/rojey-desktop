@@ -1157,7 +1157,7 @@ async function printerStatus() {
 const bstate = { running: false, started: 0, ok: null, lastError: '', lastAt: 0, retryAt: 0 };
 function backupCfg() { return store.sec.backup || null; }
 // A login that came from one website belongs to that website. After the website address changes, sales wait
-// here until the new website's own login arrives, so they never go into the other shop's database.
+// here until the new website's own login arrives, so new sales never go into the old shop's database.
 function backupPaused() { const c = backupCfg(); return !!(c && c.enabled && c.source === 'web' && c.site !== store.cfg.baseUrl); }
 function applyBackupCfg() { backup.configure(backupPaused() ? { ...backupCfg(), enabled: false } : backupCfg()); }
 function useBackupCfg(c, why) {

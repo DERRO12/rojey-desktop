@@ -99,7 +99,7 @@ The logins are kept on the website, in **Setting > Backup Server** (only a user 
 1. Fill in that page once per website. On the VPS copies, `deploy/setup-db-sync-user.sh` fills it in by itself.
 2. Sign in as an admin once on each till. The till takes the login from its website within about a minute, tests it, and starts sending. Later changes on that page arrive the same way.
 
-A backup that works is never replaced by a login that does not. If the till's website address is changed, sales wait on the till until the new website's login arrives, so they never go into the other shop's database. The website address must start with `https://`.
+A backup that works is never replaced by a login that does not. If the till's website address is changed, sales wait on the till until the new website's login arrives, so new sales never go into the old shop's database. (As before, the till also sends its paid sales of the last 3 days to the new address if they are missing there.) The website address must start with `https://`.
 
 ### By hand
 

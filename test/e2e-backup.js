@@ -196,8 +196,11 @@ module.exports = async function backupTests({ page, A, call, check, waitFor, onP
   check('back on the first website: its own database again, by itself', await waitFor(async () => (await cfgNow()).dbName === dbA && (await call(page, 'status')).backup.ok !== false, 20000), await cfgNow());
   const typed = await call(page, 'backup:save', cfgDirect);
   check('typing a login on the till still works', typed.ok && !typed.cfg.fromWeb && typed.cfg.dbName === dbName);
+  // the proof check copies sales again after each change of database: let that finish before the backup goes away
+  check('nothing is left waiting for the backup', await waitFor(async () => { await new Promise((r) => setTimeout(r, 3500)); return (await call(page, 'status')).backup.pending === 0; }, 40000), (await call(page, 'status')).backup);
   C.server.close();
 
   await call(page, 'nav', 'pos'); await onPage(page, 'pos.html');
-  gate.close(); await q(`DROP DATABASE ${dbA}; DROP DATABASE ${dbC}`); await root.end();
+  gate.unref();   // the rest of the test still writes to this backup
+  await q(`DROP DATABASE ${dbA}; DROP DATABASE ${dbC}`); await root.end();
 };
