@@ -133,7 +133,7 @@ function statusPayload() {
     online, ...db.syncCounts(), syncing: state.syncing, lastSync: state.lastSync, lastError: state.lastError,
     lastPull: db.get('last_pull', 0), pulling: state.pulling, lastPullError: state.lastPullError, baseUrl: store.cfg.baseUrl,
     legacyPending: db.legacyPending().length,
-    backup: backup && backup.enabled() ? { on: true, pending: db.backupCount(), ok: bstate.ok, lastError: bstate.lastError, lastAt: bstate.lastAt } : { on: false },
+    backup: backupPaused() ? { on: true, pending: db.backupCount(), ok: false, lastError: 'the website address changed: an admin must sign in here once so this till gets the backup login of the new website', lastAt: bstate.lastAt } : backup && backup.enabled() ? { on: true, pending: db.backupCount(), ok: bstate.ok, lastError: bstate.lastError, lastAt: bstate.lastAt } : { on: false },
   };
 }
 let statusTimer = null;
@@ -238,6 +238,7 @@ async function backgroundPull() {
     // role changes apply at the next sign-in, as on the website, and the website's login log stays exact
     const r = await pullWith(id).catch(() => ({ ok: false }));
     if (r && r.ok === false && r.login && acc && acc.creds) { server.loggedIn.delete(id); if (await ensureSession(accountById(id))) await pullWith(id).catch(() => {}); }
+    await pullWebBackup().catch((e) => log('backup settings from the website: ' + e.message));
     return;
   }
   if (acc && acc.creds && Date.now() - lastPermRefresh > PERM_REFRESH_MS) {
@@ -248,6 +249,7 @@ async function backgroundPull() {
   } else if (server.loggedIn.get('perm_' + id)) key = 'perm_' + id;
   if (!current) return;
   await pullWith(key).catch(() => {});
+  await pullWebBackup().catch((e) => log('backup settings from the website: ' + e.message));
 }
 
 // Signing out on the till signs out on the website too (it closes the person's row in the website's login log),
@@ -310,6 +312,7 @@ async function signIn(creds) {
   current = { ...info, account: accountId, isAdmin: isAdminUser(info) };
   log('signed in: ' + current.name + ' (' + (verifiedOnline ? 'online' : 'offline') + ')');
   if (verifiedOnline && db.hasMenu()) backgroundPull();
+  webBackup.next = 0;
   state.lastRunningPull = 0;            // running orders straight away
   kick();
   return { ok: true, user: publicUser() };
@@ -648,7 +651,7 @@ async function syncOnce(limit = 25) {
     // 4) running orders from other tills: their own loop (runningLoop), so a long upload never delays them
     runningTick();
     // 5) keep the database small
-    const removed = db.purgeSynced(store.cfg.keepSyncedDays, backup && backup.enabled());
+    const removed = db.purgeSynced(store.cfg.keepSyncedDays, !!(backupCfg() || {}).enabled);   // also while the backup is paused
     if (removed) log('removed ' + removed + ' uploaded orders older than ' + store.cfg.keepSyncedDays + ' days');
   } finally {
     if (run === syncRun) { state.syncing = false; pushStatus(); if (state.again) { state.again = false; setTimeout(() => syncOnce().catch((e) => log('sync error ' + e.message)), 0); } }
@@ -972,11 +975,10 @@ function registerIpc() {
     needAdmin();
     const c = mergeBackupCfg(input || {});
     if (c.enabled && (!c.dbName || !c.dbUser)) throw new Error('Type the database name and user');
-    store.sec.backup = c; store.saveSecure(); applyBackupCfg(); bstate.retryAt = 0; bstate.lastError = '';
-    log('backup server ' + (c.enabled ? 'on: ' + (c.sshHost ? c.sshUser + '@' + c.sshHost + ':' + c.sshPort + ' -> ' : '') + c.dbName : 'off'));
-    setTimeout(() => backupOnce().catch(() => {}), 50);
+    useBackupCfg({ ...c, source: 'till' }, 'typed on this till');
     return { ok: true, cfg: publicBackupCfg() };
   });
+  h('backup:web', async () => { needAdmin(); return pullWebBackup(true); });
   h('reports:backup', async (kind, f) => { needAdmin(); return backupReport(kind, f || {}); });
   // website-style reports: admins see everything; anyone else only their own sales
   h('reports:list', () => {
@@ -1011,11 +1013,12 @@ function registerIpc() {
         log('website address changed from ' + store.cfg.baseUrl + ' to ' + base + '; waiting orders will upload to the new address');
         patch.baseUrl = base;
         server.loggedIn.clear();
-        online = false;
+        online = false; webBackup.next = 0;
       }
     }
     patch.keepSyncedDays = Math.max(0, Math.min(60, Number(patch.keepSyncedDays != null ? patch.keepSyncedDays : store.cfg.keepSyncedDays) || 0));
     store.saveConfig(patch);
+    applyBackupCfg();          // a new website address pauses the old website's backup login
     setTimeout(probe, 10);
     return { ok: true };
   });
@@ -1153,7 +1156,70 @@ async function printerStatus() {
 // retries, so a slow or missing backup never holds up the website, and the website never holds up the backup.
 const bstate = { running: false, started: 0, ok: null, lastError: '', lastAt: 0, retryAt: 0 };
 function backupCfg() { return store.sec.backup || null; }
-function applyBackupCfg() { backup.configure(backupCfg()); }
+// A login that came from one website belongs to that website. After the website address changes, sales wait
+// here until the new website's own login arrives, so they never go into the other shop's database.
+function backupPaused() { const c = backupCfg(); return !!(c && c.enabled && c.source === 'web' && c.site !== store.cfg.baseUrl); }
+function applyBackupCfg() { backup.configure(backupPaused() ? { ...backupCfg(), enabled: false } : backupCfg()); }
+function useBackupCfg(c, why) {
+  store.sec.backup = c; store.saveSecure(); applyBackupCfg(); bstate.retryAt = 0; bstate.lastError = '';
+  log('backup server ' + (c.enabled ? 'on: ' + (c.sshHost ? c.sshUser + '@' + c.sshHost + ':' + c.sshPort + ' -> ' : '') + c.dbName : 'off') + ' (' + why + ')');
+  setTimeout(() => backupOnce().catch(() => {}), 50); pushStatus();
+}
+
+// The website keeps its own backup login in Setting > Backup Server. While an admin is signed in, the till
+// takes it from there, so nobody types it on each till. A login typed by hand in Settings > 6 on version 2.9
+// or newer (source 'till') is left alone until an admin asks for the website's one.
+const WEB_BACKUP_MS = Number(process.env.ROJEY_WEB_BACKUP_MS) || 60 * 1000;
+const webBackup = { next: 0, running: false };
+function safeForSecrets(base) {
+  try {
+    const u = new URL(base);
+    return u.protocol === 'https:' || /^(localhost|127\.\d+\.\d+\.\d+|10\.\d+\.\d+\.\d+|192\.168\.\d+\.\d+|172\.(1[6-9]|2\d|3[01])\.\d+\.\d+)$/.test(u.hostname);
+  } catch { return false; }
+}
+async function pullWebBackup(asked = false) {
+  const no = (error) => ({ ok: false, error });
+  if (!current || !current.isAdmin) return no('Admins only');
+  if (!asked && ((backupCfg() || {}).source === 'till' || Date.now() < webBackup.next)) return no('');
+  if (!online) return no('No internet: the website is needed to get its backup login');
+  const site = store.cfg.baseUrl;
+  if (!safeForSecrets(site)) return no('The website address must start with https:// before passwords can be fetched from it');
+  if (webBackup.running) return no('Already asking the website. Try again in a moment.');
+  webBackup.running = true; webBackup.next = Date.now() + WEB_BACKUP_MS;
+  try {
+    const id = current.account;
+    const ask = async () => {
+      if (!(await ensureSession(accountById(id)))) return { state: 'login' };
+      return server.backupSettings(id);
+    };
+    let r = await ask();
+    if (r.state === 'login') { server.loggedIn.delete(id); r = await ask(); }
+    if (r.state === 'denied') { webBackup.next = Date.now() + 10 * WEB_BACKUP_MS; return no('The website gives the backup login only to a user with the role Admin'); }
+    if (r.state === 'missing') { webBackup.next = Date.now() + 10 * WEB_BACKUP_MS; return no('This website has no Backup Server page yet. Update the website, or type the values here.'); }
+    if (r.state === 'none') return no('The backup login is not filled in on the website yet (Setting > Backup Server)');
+    if (r.state !== 'ok') return no('The website did not answer (' + (r.text || r.state) + ')');
+    if (site !== store.cfg.baseUrl) return no('The website address changed meanwhile');
+    const w = r.settings;
+    const c = { ...cleanBackupCfg({ enabled: Number(w.enabled) === 1, sshHost: w.ssh_host, sshPort: w.ssh_port, sshUser: w.ssh_user, sshPassword: w.ssh_password, dbHost: w.db_host, dbPort: w.db_port, dbName: w.db_name, dbUser: w.db_user, dbPassword: w.db_password }), source: 'web', site };
+    const old = backupCfg() || {};
+    if (JSON.stringify(old) === JSON.stringify(c)) return { ok: true, cfg: publicBackupCfg() };
+    if (!c.enabled) {
+      // switched off on the website: a login typed by hand here keeps working unless an admin asked
+      if (!asked && old.enabled && old.source !== 'web') return no('');
+      useBackupCfg(c, 'from the website');
+      return { ok: true, cfg: publicBackupCfg() };
+    }
+    // a backup that works now is replaced only by one that works too
+    const t = await backup.test(c);
+    if (site !== store.cfg.baseUrl) return no('The website address changed meanwhile');
+    if (!t.ok && backup.enabled() && bstate.ok !== false) {
+      log('the backup login from the website does not work, keeping the one in use: ' + t.error);
+      return no('The login from the website does not work, so this till keeps the one it has. ' + t.error);
+    }
+    useBackupCfg(c, 'from the website');
+    return { ok: true, cfg: publicBackupCfg(), warning: t.ok ? '' : t.error };
+  } finally { webBackup.running = false; }
+}
 function backupMeta(sale) {
   const s = posSettings();
   const u = sale.user_id ? db.user(sale.user_id) : null;
@@ -1199,16 +1265,18 @@ async function backupAll() {
 }
 function publicBackupCfg() {
   const c = backupCfg() || {};
-  return { enabled: !!c.enabled, sshHost: c.sshHost || '', sshPort: c.sshPort || 22, sshUser: c.sshUser || '', hasSshPassword: !!c.sshPassword, dbHost: c.dbHost || '127.0.0.1', dbPort: c.dbPort || 3306, dbName: c.dbName || '', dbUser: c.dbUser || '', hasDbPassword: !!c.dbPassword };
+  return { enabled: !!c.enabled, fromWeb: c.source === 'web', sshHost: c.sshHost || '', sshPort: c.sshPort || 10087, sshUser: c.sshUser || '', hasSshPassword: !!c.sshPassword, dbHost: c.dbHost || '127.0.0.1', dbPort: c.dbPort || 3306, dbName: c.dbName || '', dbUser: c.dbUser || '', hasDbPassword: !!c.dbPassword };
 }
 function mergeBackupCfg(input) {
   const old = backupCfg() || {};
-  const c = {
-    enabled: !!input.enabled, sshHost: String(input.sshHost || '').trim(), sshPort: Number(input.sshPort) || 22, sshUser: String(input.sshUser || '').trim(),
-    sshPassword: input.sshPassword ? String(input.sshPassword) : old.sshPassword || '', dbHost: String(input.dbHost || '127.0.0.1').trim(), dbPort: Number(input.dbPort) || 3306,
-    dbName: String(input.dbName || '').trim(), dbUser: String(input.dbUser || '').trim(), dbPassword: input.dbPassword ? String(input.dbPassword) : old.dbPassword || '',
+  return cleanBackupCfg({ ...input, sshPassword: input.sshPassword || old.sshPassword, dbPassword: input.dbPassword || old.dbPassword });
+}
+function cleanBackupCfg(input) {
+  return {
+    enabled: !!input.enabled, sshHost: String(input.sshHost || '').trim(), sshPort: Number(input.sshPort) || 10087, sshUser: String(input.sshUser || '').trim(),
+    sshPassword: String(input.sshPassword || ''), dbHost: String(input.dbHost || '127.0.0.1').trim(), dbPort: Number(input.dbPort) || 3306,
+    dbName: String(input.dbName || '').trim(), dbUser: String(input.dbUser || '').trim(), dbPassword: String(input.dbPassword || ''),
   };
-  return c;
 }
 
 // Which reports the signed-in person may open is exactly their role on the website (tbl_role_access, sent to the

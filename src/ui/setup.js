@@ -120,8 +120,21 @@
     $('#bkOn').checked = c.enabled; $('#bkSshHost').value = c.sshHost; $('#bkSshPort').value = c.sshPort || ''; $('#bkSshUser').value = c.sshUser;
     $('#bkDbHost').value = c.dbHost; $('#bkDbPort').value = c.dbPort || ''; $('#bkDbName').value = c.dbName; $('#bkDbUser').value = c.dbUser;
     $('#bkSshPass').placeholder = c.hasSshPassword ? '(saved)' : ''; $('#bkDbPass').placeholder = c.hasDbPassword ? '(saved)' : '';
+    $('#bkFrom').textContent = c.fromWeb
+      ? 'These come from the website (Setting > Backup Server) and follow it whenever an admin is signed in here. Saving other values below stops that on this till.'
+      : c.dbName ? 'These were typed on this till. Press the button to use the ones from the website (Setting > Backup Server) instead.'
+        : 'Fill them in once on the website (Setting > Backup Server) and press the button, or type them here.';
     $('#bkMsg').textContent = bkStatus(r.status);
   }
+  $('#bkWeb').onclick = async () => {
+    $('#bkMsg').textContent = 'Asking the website...';
+    const r = await api.call('backup:web');
+    if (!r || !r.ok) { $('#bkMsg').textContent = (r && r.error) || 'The website did not answer'; return toast((r && r.error) || 'Not changed', 'error', 6000); }
+    $('#bkSshPass').value = ''; $('#bkDbPass').value = '';
+    await bkLoad();
+    if (r.warning) { $('#bkMsg').textContent = 'Saved, but not working yet: ' + r.warning; return toast('Saved, but not working yet', 'error', 6000); }
+    toast('Backup server taken from the website', 'success');
+  };
   $('#bkTest').onclick = async () => {
     $('#bkMsg').textContent = 'Connecting...';
     const r = await api.call('backup:test', bkCollect());
