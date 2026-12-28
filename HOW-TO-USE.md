@@ -1,4 +1,4 @@
-# Rojey POS 2.8.0: how to use
+# Rojey POS 2.9.0: how to use
 
 Rojey POS 2.5 is a till program for Windows. It has its own database, so it keeps working when there is no internet. It sends everything to your website (pos.rojeycreamery.com) by itself when the internet is back. Nothing on the website needs to change.
 
@@ -92,7 +92,18 @@ Items the kitchen already has are not sent to the kitchen again.
 
 Every sale and running order also goes **straight into the backup database** on your VPS (not through a website). The main website still gets everything exactly as before.
 
-Set it up once on **each** till: **Settings > 6. Backup server**. Type the values the VPS setup script printed (`deploy/setup-db-sync-user.sh`):
+### From the website (2.9.0)
+
+The logins are kept on the website, in **Setting > Backup Server** (only a user with the role Admin sees it). Each website has its own, so an arua till gets the `arua` database and a pos till gets `rojey_backup`.
+
+1. Fill in that page once per website. On the VPS copies, `deploy/setup-db-sync-user.sh` fills it in by itself.
+2. Sign in as an admin once on each till. The till takes the login from its website within about a minute, tests it, and starts sending. Later changes on that page arrive the same way.
+
+A backup that works is never replaced by a login that does not. If the till's website address is changed, sales wait on the till until the new website's login arrives, so new sales never go into the old shop's database. (As before, the till also sends its paid sales of the last 3 days to the new address if they are missing there.) The website address must start with `https://`.
+
+### By hand
+
+If the website does not have that page yet, use **Settings > 6. Backup server** on the till. A login typed here stays until an admin presses **Get from website**. (A login typed on 2.8.0 or older follows the website by itself.)
 
 1. Tick **Send every sale to the backup server too**.
 2. SSH address `93.127.133.65`, SSH port `10087` (port 22 is closed from outside), tunnel user `rojeyapp` and its tunnel password. **Never the server's administrator password.**
@@ -102,7 +113,7 @@ Set it up once on **each** till: **Settings > 6. Backup server**. Type the value
 
 Passwords are kept encrypted on the till; leave a password box empty to keep the saved one. The rows written are the same ones the website writes (sale, items, modifiers, payments, tables, stock used), so the website's own reports work on the backup database too. Orders made in a web browser on the main website do not pass through a till, so they are not copied.
 
-The "Backup website address" of 2.7.3 and 2.7.4 is gone: tills that had it need the backup server typed in Settings > 6.
+The "Backup website address" of 2.7.3 and 2.7.4 is gone: tills that had it need the backup server set up as above.
 
 ## Reports
 

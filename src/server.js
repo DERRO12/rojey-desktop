@@ -240,6 +240,19 @@ class Server {
     return this.postJson(key, 'Sale/getAjaxData', { draw: '1', start: '0', length: String(f.length || 1000), user_id: String(f.user_id || ''), from_datetime: f.from_datetime || '', to_datetime: f.to_datetime || '', 'search[value]': '' }, 30000);
   }
 
+  // Setting > Backup Server on the website: the backup login that belongs to this website (role Admin only).
+  // Returns { state: 'ok'|'none'|'denied'|'missing'|'login'|'error', settings }
+  async backupSettings(key) {
+    const r = await request(jar(key), this.url('Backup_setting/desktop'), { method: 'POST', form: {}, timeout: 15000, headers: { 'X-Requested-With': 'XMLHttpRequest' } });
+    if (r.location) return { state: /Authentication/i.test(r.location) ? 'login' : 'missing' };
+    if (isLoginPage({ body: r.body })) return { state: 'login' };
+    if (r.status === 403) return { state: 'denied' };
+    let j = null; try { j = JSON.parse(String(r.body).trim()); } catch { /* */ }
+    if (r.status === 404 || (r.status === 200 && !(j && j.status === true))) return { state: 'missing' };   // website without this page
+    if (r.status !== 200) return { state: 'error', text: 'HTTP ' + r.status };
+    return j.configured && j.settings ? { state: 'ok', settings: j.settings } : { state: 'none' };
+  }
+
   async pullRunning(key, ownNos, allNos) {
     return this.postJson(key, 'Sale/get_all_running_order_for_new_pc', { sale_no_all: ownNos.join(','), sale_no_all_for_invoice: allNos.join(',') }, 10000);
   }

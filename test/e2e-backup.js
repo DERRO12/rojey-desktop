@@ -4,6 +4,7 @@
 const fs = require('fs');
 const path = require('path');
 const net = require('net');
+const { createFakeServer } = require('./fake-server');
 
 module.exports = async function backupTests({ page, A, call, check, waitFor, onPage, listen }) {
   if (!process.env.ROJEY_TEST_DB) { console.log('version 2.7: backup server tests skipped (set ROJEY_TEST_DB)'); return; }
@@ -145,6 +146,61 @@ module.exports = async function backupTests({ page, A, call, check, waitFor, onP
   check('and the report by person', await waitFor(async () => /Admin User/.test(await page.textContent('#tbl')), 10000));
   await call(page, 'nav', 'setup'); await onPage(page, 'setup.html');
   check('Settings show the backup server to the admin', await waitFor(async () => (await page.isVisible('#backupSec')) && (await page.inputValue('#bkDbName')) === dbName && /Working|Waiting/.test(await page.textContent('#bkMsg')), 10000), await page.textContent('#bkMsg'));
+
+  // 2.9: the website keeps its own backup login (Setting > Backup Server) and the till takes it from there
+  console.log('version 2.9: backup login from the website');
+  const web = (over) => ({ enabled: 1, ssh_host: '', ssh_port: '', ssh_user: '', ssh_password: '', db_host: '127.0.0.1', db_port: String(gatePort), db_name: dbName, db_user: du, db_password: dpw, ...over });
+  const cfgNow = async () => (await call(page, 'backup:get')).cfg;
+  const mk = async (name) => { await q(`DROP DATABASE IF EXISTS ${name}; CREATE DATABASE ${name}; USE ${name}; ` + fs.readFileSync(path.join(__dirname, 'backup-schema.sql'), 'utf8')); };
+  const has = async (name, no) => (await q(`SELECT id FROM ${name}.tbl_sales WHERE sale_no=?`, [no])).length > 0;
+  const sell = () => call(page, 'pos:save', { action: 'pay', orderType: 2, lines: [{ food_menu_id: 11, qty: 1 }] });
+  const dbA = dbName + '_a'; const dbC = dbName + '_c';
+  await mk(dbA); await mk(dbC);
+
+  const noPage = await call(page, 'backup:web');
+  check('a website without the page: said clearly, nothing changes', noPage.ok === false && /no Backup Server page/i.test(noPage.error) && (await cfgNow()).dbName === dbName, noPage);
+  A.S.backupSettings = web({ db_name: dbA });
+  await new Promise((r) => setTimeout(r, 6000));
+  check('a login typed on this till is not replaced by itself', (await cfgNow()).dbName === dbName && !(await cfgNow()).fromWeb);
+  await call(page, 'nav', 'setup'); await onPage(page, 'setup.html');
+  await waitFor(() => page.isVisible('#bkWeb'));
+  await page.click('#bkWeb');
+  check('Get from website: the till uses the website\'s login', await waitFor(async () => (await page.inputValue('#bkDbName')) === dbA && /come from the website/.test(await page.textContent('#bkFrom')), 10000), await cfgNow());
+  check('and never shows the passwords', !JSON.stringify(await call(page, 'backup:get')).includes(dpw));
+  const w1 = await sell();
+  check('sales go into the website\'s own backup database', await waitFor(() => has(dbA, w1.saleNo), 15000));
+  A.S.backupSettings = web({ db_name: dbA, db_password: 'wrong' });
+  await new Promise((r) => setTimeout(r, 5000));
+  const w2 = await sell();
+  check('a wrong password on the website does not break a working backup', await waitFor(() => has(dbA, w2.saleNo), 15000));
+  A.S.backupSettings = web({ db_name: dbName });
+  check('a change on the website reaches the till by itself', await waitFor(async () => (await cfgNow()).dbName === dbName, 20000));
+  A.S.backupSettings = web({ db_name: dbA });
+  await waitFor(async () => (await cfgNow()).dbName === dbA, 20000);
+
+  // another website (another shop): its sales must never go into this one's database
+  const C = createFakeServer(); const urlC = `http://127.0.0.1:${await listen(C.server)}/`;
+  const urlA = (await call(page, 'setup:get')).cfg.baseUrl;
+  await call(page, 'setup:save', { baseUrl: urlC });
+  await waitFor(async () => (await call(page, 'status')).online, 15000);
+  const w3 = await sell();
+  const st3 = (await call(page, 'status')).backup;
+  check('after the website address changes, sales wait for the new website\'s login', st3.on && st3.ok === false && st3.pending >= 1 && /address changed/.test(st3.lastError), st3);
+  await new Promise((r) => setTimeout(r, 3000));
+  check('and do not go into the old website\'s database', !(await has(dbA, w3.saleNo)));
+  C.S.backupSettings = web({ db_name: dbC });
+  await call(page, 'backup:web');
+  check('with the new website\'s login they go into its own database', await waitFor(() => has(dbC, w3.saleNo), 20000) && !(await has(dbA, w3.saleNo)));
+  await call(page, 'setup:save', { baseUrl: urlA });
+  await waitFor(async () => (await call(page, 'status')).online, 15000);
+  check('back on the first website: its own database again, by itself', await waitFor(async () => (await cfgNow()).dbName === dbA && (await call(page, 'status')).backup.ok !== false, 20000), await cfgNow());
+  const typed = await call(page, 'backup:save', cfgDirect);
+  check('typing a login on the till still works', typed.ok && !typed.cfg.fromWeb && typed.cfg.dbName === dbName);
+  // the proof check copies sales again after each change of database: let that finish before the backup goes away
+  check('nothing is left waiting for the backup', await waitFor(async () => { await new Promise((r) => setTimeout(r, 3500)); return (await call(page, 'status')).backup.pending === 0; }, 40000), (await call(page, 'status')).backup);
+  C.server.close();
+
   await call(page, 'nav', 'pos'); await onPage(page, 'pos.html');
-  gate.close(); await root.end();
+  gate.unref();   // the rest of the test still writes to this backup
+  await q(`DROP DATABASE ${dbA}; DROP DATABASE ${dbC}`); await root.end();
 };

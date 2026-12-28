@@ -113,6 +113,11 @@ function createFakeServer() {
     if (!user) return redirect(res, base + 'Authentication/index');
     if (p === 'Authentication/logOut') { S.logouts = (S.logouts || []).concat([user.id]); S.sessions.delete(sid); return redirect(res, base + 'Authentication/index'); }
 
+    if (p === 'Backup_setting/desktop' && S.backupSettings !== undefined) {
+      const admin = user.role === 'Admin';
+      res.writeHead(admin ? 200 : 403, { 'Content-Type': 'application/json' });
+      return res.end(JSON.stringify(admin ? { status: true, configured: !!S.backupSettings, settings: S.backupSettings } : { status: false, reason: 'admin' }));
+    }
     if (p === 'Sale/POS') return redirect(res, base + 'POSChecker/posAndWaiterMiddleman');
     if (p === 'POSChecker/posAndWaiterMiddleman') {
       if (!S.registerOpen[user.id]) return redirect(res, base + 'Register/openRegister');
