@@ -253,6 +253,33 @@ class Server {
     return j.configured && j.settings ? { state: 'ok', settings: j.settings } : { state: 'none' };
   }
 
+  // Delete a finished sale the way the website's own sales list does: find it there by its number, then open that
+  // row's delete link (the website checks the role and writes its "Deleted Sale" log under this person).
+  // Its running order goes first, or the website would show it as an open order again.
+  async removeSale(key, saleNo) {
+    const k = await this.mergeDelete(key, saleNo);
+    if (k.state !== 'ok') return k;
+    const find = async () => {
+      const r = await this.postJson(key, 'Sale/getAjaxData', { draw: '1', start: '0', length: '200', user_id: '', from_datetime: '', to_datetime: '', 'search[value]': saleNo }, 30000);
+      if (r.state !== 'ok') return r;
+      if (!r.json || !Array.isArray(r.json.data)) return { state: 'error', text: 'The website did not send its sales list' };
+      return { state: 'ok', rows: r.json.data.filter((a) => Array.isArray(a) && decodeEntities(String(a[1]).replace(/<[^>]*>/g, '')).trim() === saleNo) };
+    };
+    let f = await find(); if (f.state !== 'ok') return f;
+    const removed = f.rows.length;
+    for (const a of f.rows) {
+      const m = /Sale\/deleteSale\/([A-Za-z0-9_%=+-]+)/.exec(String(a[a.length - 1]));
+      if (!m) return { state: 'denied', text: 'The website shows no delete button for this sale' };
+      const r = await request(jar(key), this.url('Sale/deleteSale/' + m[1]), { timeout: 30000, headers: { 'X-Requested-With': 'XMLHttpRequest' } });
+      if (r.location && /userProfile/i.test(r.location)) return { state: 'denied', text: 'The website does not allow this person to delete sales' };
+      if (r.location && /Register\/openRegister/i.test(r.location)) return { state: 'register' };
+      if (r.location && /Authentication|Outlet\/outlets/i.test(r.location)) return { state: 'login' };
+      if (r.status >= 400) return { state: 'error', text: 'HTTP ' + r.status };
+    }
+    if (removed) { f = await find(); if (f.state !== 'ok') return f; if (f.rows.length) return { state: 'error', text: 'The website still has the sale' }; }
+    return { state: 'ok', removed };
+  }
+
   async pullRunning(key, ownNos, allNos) {
     return this.postJson(key, 'Sale/get_all_running_order_for_new_pc', { sale_no_all: ownNos.join(','), sale_no_all_for_invoice: allNos.join(',') }, 10000);
   }

@@ -41,6 +41,18 @@ class Backup {
   }
 
   // one connection, made again whenever it breaks
+  // All writes use one connection, so one finishes (or rolls back) before the next begins.
+  inTurn(fn) {
+    const before = this.turn || Promise.resolve();
+    const run = (async () => {
+      let t; const stuck = new Promise((r) => { t = setTimeout(() => r('stuck'), 90000); });
+      if ((await Promise.race([before, stuck])) === 'stuck') this.close();      // the broken connection undoes its half-written sale
+      clearTimeout(t);
+      return fn();
+    })();
+    this.turn = run.catch(() => {});
+    return run;
+  }
   async db() {
     if (this.conn) return this.conn;
     if (!this.connecting) this.connecting = this.open(this.cfg).then((r) => { this.conn = r.conn; this.ssh = r.ssh; return r.conn; }).finally(() => { this.connecting = null; });
@@ -137,7 +149,8 @@ class Backup {
 
   // Sale/push_online, step by step, as the seller (meta.user_id) at this outlet.
   // meta: { user_id, designation, outlet_id, company_id, counter_id, pre_or_post_payment }
-  async pushSale(orderJson, meta) {
+  pushSale(orderJson, meta) { return this.inTurn(() => this._pushSale(orderJson, meta)); }
+  async _pushSale(orderJson, meta) {
     const o = typeof orderJson === 'string' ? JSON.parse(orderJson) : orderJson;
     const conn = await this.db();
     const saleNo = o.sale_no;
@@ -250,7 +263,8 @@ class Backup {
 
   // A running order (placed, changed, KOT or bill printed, not paid yet): kept in tbl_kitchen_sales like the
   // website's own POS keeps it, so the backup shows every order the moment it changes.
-  async pushRunning(orderJson, meta) {
+  pushRunning(orderJson, meta) { return this.inTurn(() => this._pushRunning(orderJson, meta)); }
+  async _pushRunning(orderJson, meta) {
     const o = typeof orderJson === 'string' ? JSON.parse(orderJson) : orderJson;
     const conn = await this.db();
     if (!(await this.columns(conn, 'tbl_kitchen_sales'))) return { ok: true, skipped: true };
@@ -287,11 +301,38 @@ class Backup {
   }
 
   // a running order cancelled (or fully split) on the till
-  async cancelRunning(saleNo, meta) {
+  cancelRunning(saleNo, meta) { return this.inTurn(() => this._cancelRunning(saleNo, meta)); }
+  async _cancelRunning(saleNo, meta) {
     const conn = await this.db();
     if (!(await this.columns(conn, 'tbl_kitchen_sales'))) return { ok: true, skipped: true };
     await this.update(conn, 'tbl_kitchen_sales', { del_status: 'Deleted' }, "sale_no=? AND del_status='Live' AND order_status=1" + (meta.outlet_id ? ' AND (outlet_id=? OR outlet_id IS NULL)' : ''), [saleNo, ...(meta.outlet_id ? [meta.outlet_id] : [])]);
     return { ok: true };
+  }
+
+  // A finished sale an admin deleted: marked deleted (every report counts only Live rows), so it can still be looked up.
+  deleteSale(saleNo, meta) { return this.inTurn(() => this._deleteSale(saleNo, meta)); }
+  async _deleteSale(saleNo, meta) {
+    const conn = await this.db();
+    const scope = "sale_no=? AND del_status='Live'" + (meta.outlet_id ? ' AND (outlet_id=? OR outlet_id IS NULL)' : '');
+    const args = [saleNo, ...(meta.outlet_id ? [meta.outlet_id] : [])];
+    await conn.beginTransaction();
+    try {
+      const rows = await this.all(conn, 'tbl_sales', `SELECT id FROM tbl_sales WHERE ${scope}`, args);
+      for (const { id } of rows) {
+        for (const [tb, col] of [['tbl_sales_details', 'sales_id'], ['tbl_sale_payments', 'sale_id'], ['tbl_orders_table', 'sale_id'], ['tbl_sale_consumptions', 'sale_id'], ['tbl_sale_consumptions_of_menus', 'sales_id'], ['tbl_sale_consumptions_of_modifiers_of_menus', 'sales_id']]) {
+          if (((await this.columns(conn, tb)) || new Set()).has('del_status')) await conn.query(`UPDATE \`${tb}\` SET del_status='Deleted' WHERE ${col}=?`, [id]);
+        }
+        await conn.query("UPDATE tbl_sales SET del_status='Deleted' WHERE id=?", [id]);
+      }
+      if (await this.columns(conn, 'tbl_kitchen_sales')) await conn.query(`UPDATE tbl_kitchen_sales SET del_status='Deleted' WHERE ${scope}`, args);
+      await conn.commit();
+      return { removed: rows.length };
+    } catch (e) { await conn.rollback().catch(() => {}); throw e; }
+  }
+  // which of these sales an admin deleted (and nobody has live)
+  async deletedOnes(saleNos) {
+    const rows = await this.query('tbl_sales', "SELECT sale_no, MAX(del_status='Live') live, MAX(del_status='Deleted') gone FROM tbl_sales WHERE sale_no IN (?) GROUP BY sale_no", [saleNos]);
+    return rows.filter((r) => !Number(r.live) && Number(r.gone)).map((r) => r.sale_no);
   }
 
   async has(table) { const conn = await this.db(); return !!(await this.columns(conn, table)); }

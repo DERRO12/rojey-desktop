@@ -15,9 +15,11 @@ const { parsePosPage, mergeBootstrap, applyPull } = require('./pull');
 const { buildOrderJson, parseServerOrder } = require('./order');
 const { Updater } = require('./updater');
 const { Backup, isNetworkError } = require('./backup');
+const { Lan, makeKey, placeOf, WEAK } = require('./lan');
 const reports = require('./reports');
 const webreports = require('./webreports');
 let backup = null;
+let lan = null;
 let updater = null;
 const { Printer } = require('./print');
 const calc = require('./ui/calc');
@@ -133,6 +135,7 @@ function statusPayload() {
     online, ...db.syncCounts(), syncing: state.syncing, lastSync: state.lastSync, lastError: state.lastError,
     lastPull: db.get('last_pull', 0), pulling: state.pulling, lastPullError: state.lastPullError, baseUrl: store.cfg.baseUrl,
     legacyPending: db.legacyPending().length,
+    lan: lanStatus(), seesAll: !!current && cashierUserIds().length > 0, signedIn: !!current, deletes: db.deletesWaiting().length,
     backup: backupPaused() ? { on: true, pending: db.backupCount(), ok: false, lastError: 'the website address changed: an admin must sign in here once so this till gets the backup login of the new website', lastAt: bstate.lastAt } : backup && backup.enabled() ? { on: true, pending: db.backupCount(), ok: bstate.ok, lastError: bstate.lastError, lastAt: bstate.lastAt } : { on: false },
   };
 }
@@ -217,6 +220,7 @@ async function pullWith(accountId) {
       current.isAdmin = isAdminUser(current);
       if (permSig() !== before) { log('role permissions changed on the website for ' + current.name); send('perms-changed', publicUser()); }
     }
+    applyLan();
     autoMapPrinters();
     cacheImages().catch((e) => log('images: ' + e.message));
     log('data pulled: ' + JSON.stringify(db.counts()));
@@ -266,7 +270,7 @@ function websiteLogout(account, userId) {
   const tryNow = async () => {
     logoutWait.delete(account);
     if (current && current.account === account) return;           // signed in again: keep the session
-    const waiting = db.pendingSales(1000).some((p) => Number(p.user_id) === Number(userId)) || db.kitchenPending(1000).some((k) => Number((db.saleById(k.id) || {}).user_id) === Number(userId));
+    const waiting = db.pendingSales(1000).some((p) => Number(p.user_id) === Number(userId)) || db.kitchenPending(1000).some((k) => Number((db.saleById(k.id) || {}).user_id) === Number(userId)) || db.deletesWaiting().some((d) => Number(d.user_id) === Number(userId));
     if ((waiting || !online || state.syncing || sending.size) && Date.now() - t0 < 6 * 3600 * 1000) { logoutWait.set(account, setTimeout(tryNow, 15000)); return; }
     if (!server.loggedIn.get(account)) return;
     const r = await server.logoutWebsite(account).catch((e) => ({ ok: false, error: e.message }));
@@ -443,7 +447,9 @@ function buildSale(input, existing) {
 function saveOrder(input) {
   if (!current) throw new Error('Not signed in');
   const existing = input.saleId ? db.saleById(input.saleId) : null;
-  if (existing && existing.sync_status !== 'running') throw new Error('This order is already closed');
+  if (existing && existing.sync_status !== 'running') throw new Error(existing.del_status === 'Closed elsewhere' ? 'This order was already paid or closed on another till' : 'This order is already closed');
+  // the screen still shows the order as it was before another till changed it: saving would undo that change
+  if (existing && input.version && Number(input.version) !== Number(existing.updated_at)) return { ok: false, stale: true, error: 'This order was changed on another till.' };
   const P = perms();
   if (input.action === 'kot') need(existing ? 'modifyOrder' : 'placeOrder', existing ? 'modify orders' : 'place orders');
   if (input.action === 'pay') need(existing || input.splitNo ? 'invoice' : 'directInvoice', existing || input.splitNo ? 'take payment for orders' : 'make a direct invoice');
@@ -502,7 +508,7 @@ function saveOrder(input) {
       d.kot_qty = d.qty;
     });
   }
-  const saleId = db.saveSale({ ...header, kot_count: (existing ? existing.kot_count : 0) + (toKitchen.length ? 1 : 0) }, detailRows, payments, table);
+  const saleId = db.saveSale({ ...header, kot_count: (existing ? existing.kot_count : 0) + (toKitchen.length ? 1 : 0) }, detailRows, payments, table, { mine: true, close: existing && action === 'pay' ? 'paid' : null });
   const saved = db.saleById(saleId);
   const kitchens = db.all('tbl_kitchens', '1=1');
   let printedTo = [];
@@ -762,7 +768,11 @@ async function verifyUploads(force) {
       const r = await withAccount(current ? current.userId : chunk[0].user_id, (acc) => server.pullRunning(acc, [], chunk.map((x) => x.sale_no))).catch((e) => ({ state: 'error', text: e.message }));
       if (r.state !== 'ok' || !r.json || !Array.isArray(r.json.already_invoiced_orders)) { log('upload check: the website did not answer (' + (r.text || r.state) + ')'); break; }
       const have = new Set(r.json.already_invoiced_orders.filter(Boolean).map((o) => o.sale_no));
-      const lost = chunk.filter((x) => !have.has(x.sale_no) && Date.now() - (reverified.get(x.id) || 0) > 10 * 60 * 1000);
+      // not there because an admin deleted it on another till: leave it deleted
+      const missingNow = chunk.filter((x) => !have.has(x.sale_no)).map((x) => x.sale_no);
+      const gone = new Set(missingNow.length && backup && backup.enabled() ? await backup.deletedOnes(missingNow).catch(() => []) : []);
+      for (const no of gone) { db.deletedElsewhere(no); log('sale ' + no + ' was deleted by an admin on another till: deleted here too'); }
+      const lost = chunk.filter((x) => !have.has(x.sale_no) && !gone.has(x.sale_no) && Date.now() - (reverified.get(x.id) || 0) > 10 * 60 * 1000);
       for (const x of lost) reverified.set(x.id, Date.now());
       if (lost.length) { again += db.requeue(lost.map((x) => x.id)); log('upload check: the website does not have ' + lost.map((x) => x.sale_no).join(', ') + ': sending again'); }
     }
@@ -809,9 +819,9 @@ async function syncAll() {
 
 // A cashier on the website sees every running order of the outlet; anyone else sees only their own.
 // So the till also asks with a cashier sign-in saved on it, and everyone here sees every order.
-function cashierUserId() {
-  for (const a of Object.values(store.sec.accounts || {})) if (a && !a.broken && a.userId && String(a.designation || '').toLowerCase() === 'cashier') return Number(a.userId);
-  return null;
+// (every cashier saved here: each one sees the orders of their own counter)
+function cashierUserIds() {
+  return [...new Set(Object.values(store.sec.accounts || {}).filter((a) => a && usable(a) && a.userId && String(a.designation || '').toLowerCase() === 'cashier').map((a) => Number(a.userId)))];
 }
 const missing = new Map();   // sale_no -> how many pulls in a row did not list it
 
@@ -830,11 +840,14 @@ async function pullRunningOrders() {
   const own = local.filter((r) => r.kitchen_sync === 'pending' || r.kitchen_sync === 'cancel' || (!r.kitchen_sync && r.origin !== 'server')).map((r) => r.sale_no);
   const all = local.map((r) => r.sale_no);
   const askers = [Number(current.userId)];
-  const cid = cashierUserId(); if (cid && !askers.includes(cid)) askers.push(cid);
+  for (const id of cashierUserIds()) if (!askers.includes(id) && askers.length < 6) askers.push(id);
   const rows = new Map(); const invoiced = new Set(); const askedAs = new Set();
-  for (const uid of askers) {
+  const answers = await Promise.all(askers.map(async (uid) => {
     let usedUser = null;
     const r = await withAccount(uid, (acc) => { usedUser = Number((store.sec.accounts[acc] || {}).userId) || null; return server.pullRunning(acc, own, all); }).catch(() => ({ state: 'error' }));
+    return { r, usedUser };
+  }));
+  for (const { r, usedUser } of answers) {
     if (r.state !== 'ok' || !r.json) continue;
     if (usedUser) askedAs.add(usedUser);
     for (const o of r.json.already_invoiced_orders || []) if (o && o.sale_no) invoiced.add(o.sale_no);
@@ -842,7 +855,7 @@ async function pullRunningOrders() {
   }
   if (!askedAs.size) return;
   let changed = 0; const modified = [];
-  for (const no of invoiced) { if (all.includes(no)) { db.closedElsewhere(no); changed++; } }
+  for (const no of invoiced) { if (all.includes(no)) { if (db.closedElsewhere(no, 'paid')) changed++; } }
   const seen = new Set();
   for (const row of rows.values()) {
     if (!row || !row.sale_no || invoiced.has(row.sale_no)) continue;
@@ -850,12 +863,30 @@ async function pullRunningOrders() {
     const content = typeof row.self_order_content === 'string' ? row.self_order_content : JSON.stringify(row.self_order_content || {});
     const hash = crypto.createHash('sha1').update(content).digest('hex');
     const ex = db.saleByNo(row.sale_no);
-    if (ex && (ex.server_hash === hash || ex.sync_status !== 'running' || ex.kitchen_sync === 'pending' || ex.kitchen_sync === 'cancel')) continue;
-    // this till's own order, as it sent it: just remember the website's version
-    if (ex && !ex.server_hash && ex.origin !== 'server') { db.setServerHash(ex.id, hash); continue; }
-    if (ex) modified.push(row.sale_no);
+    const open = ex && ex.sync_status === 'running';
+    if (open && (ex.server_hash === hash || ex.kitchen_sync === 'pending')) continue;
     let o;
     try { o = parseServerOrder(content); } catch { continue; }
+    // finished here or on another till, and the website does not know yet
+    const ended = db.closed(row.sale_no);
+    if (Db.ends(ended, o.rj ? o.rj.ver : 0) || (ex && !open && !(ended && o.rj && ex.sync_status === 'cancelled'))) continue;
+    if (open && o.rj) {
+      const have = { ver: Number(ex.lan_ver) || 0, till: ex.lan_till || '' };
+      if (!Db.newer(o.rj, have)) {
+        db.setServerHash(ex.id, hash);
+        // an older upload reached the website after this till's newer one: send the newer one again
+        if (Db.newer(have, o.rj) && ex.lan_till === db.till && ex.kitchen_sync === 'done') { db.resend(ex.id); kick(); }
+        continue;
+      }
+    } else if (open) {
+      // no version: written by the web POS or an older till. The version this order was made from is not a change.
+      if (ex.web_base === hash) { db.setServerHash(ex.id, hash); continue; }
+      // this till's own order, as it sent it: just remember the website's version
+      if (!ex.server_hash && ex.origin !== 'server') { db.setServerHash(ex.id, hash); continue; }
+    }
+    if (open) modified.push(row.sale_no);
+    const version = o.rj ? { lan_ver: o.rj.ver, lan_till: o.rj.till, lan_base: o.rj.base, split_count: Math.max(o.rj.splits, ex ? Number(ex.split_count) || 0 : 0) }
+      : { lan_ver: (ex ? Number(ex.lan_ver) || 0 : 0) + 1, lan_till: 'web', lan_base: ex ? `${Number(ex.lan_ver) || 0}|${ex.lan_till || ''}` : '' };
     const s = posSettings();
     const t = calc.totals({ lines: o.lines, discount: o.discount, charge: o.charge, tips: o.tips }, s);
     const detailRows = o.lines.map((l, i) => ({
@@ -870,10 +901,11 @@ async function pullRunningOrders() {
       total_item_discount_amount: t.itemDiscount, sub_total_with_discount: t.subTotalWithDiscount, sub_total_discount_amount: t.orderDiscount,
       total_discount_amount: t.totalDiscount, sub_total_discount_value: t.orderDiscountValue, sub_total_discount_type: t.orderDiscountType,
       delivery_charge: String(t.charge), tips_amount: String(t.tips), sale_vat_objects: JSON.stringify(t.vatObjects),
-      order_status: 1, sync_status: 'running', origin: 'server', kitchen_sync: 'done', server_hash: hash, outlet_id: s.outletId || null,
+      ...version, del_status: 'Live', order_status: 1, sync_status: 'running', origin: 'server', kitchen_sync: 'done', server_hash: hash, outlet_id: s.outletId || null,
       company_id: s.companyId || null, table_id: o.table ? o.table.table_id : null,
     };
     db.saveSale(header, detailRows, [], o.table);
+    db.onOrder(row.sale_no);             // tills that cannot ask the website get it from here
     changed++;
   }
   // a pulled order that the website no longer lists was closed or cancelled on another till
@@ -893,9 +925,127 @@ async function pullRunningOrders() {
       if (db.reshare(l.sale_no)) { log('running order ' + l.sale_no + ' was not on the website any more and is not paid there: kept here and sent again'); kick(); }
       continue;
     }
-    db.closedElsewhere(l.sale_no); changed++; log('running order ' + l.sale_no + ' from another till is no longer on the website: closed here');
+    db.closedElsewhere(l.sale_no, 'gone'); changed++; log('running order ' + l.sale_no + ' from another till is no longer on the website: closed here');
   }
   if (changed) { log('running orders updated from the website: ' + changed); send('running-changed', { modified }); }
+}
+
+// ---------------------------------------------------------------------------------------------
+// tills on the same network share running orders directly (src/lan.js)
+const lanModified = []; let lanTimer = null; let lanSig = ''; let lanKeys = [];
+const cleanCode = (c) => String(c || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+function newLanCode() { const a = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789'; return Array.from({ length: 16 }, () => a[crypto.randomInt(a.length)]).join('').replace(/(.{4})(?=.)/g, '$1-'); }
+// The secret the tills have in common: the backup login (every till of a website gets the same one), or a code an admin types.
+function lanSecrets() {
+  const b = backupCfg() || {};
+  return [!backupPaused() && String(b.dbPassword || '').length >= WEAK ? 'backup:' + b.dbPassword : '', cleanCode(store.sec.lanCode).length >= WEAK ? 'code:' + cleanCode(store.sec.lanCode) : ''].filter(Boolean);
+}
+function applyLan() {
+  if (!lan) return;
+  const place = store.cfg.baseUrl && db.hasMenu() ? placeOf(store.cfg.baseUrl, posSettings().outletId) : '';
+  const secrets = lanSecrets(); const sig = md5(JSON.stringify([place, secrets]));
+  if (sig !== lanSig) { lanSig = sig; lanKeys = place ? secrets.map((x) => makeKey(x, place)) : []; }   // (making a key is slow on purpose)
+  lan.configure(store.cfg.lanOn !== false, lanKeys);
+}
+// An order changed on two tills that could not hear each other: nothing either of them added is dropped. The newer
+// version is kept, plus the items (or quantity) only the other one has; an item too many can be taken off by a person,
+// an item that vanished from the bill is a lost sale. Both tills work this out alike, so they end up the same.
+function mergeOrders(no, a, b) {
+  const ver = (x) => ({ ver: Number(x.ver) || 0, till: x.till });
+  const [win, lose] = Db.newer(ver(a), ver(b)) ? [a, b] : [b, a];
+  const keyOf = (l) => JSON.stringify([Number(l.food_menu_id), (l.modifiers || []).map((m) => Number(m.id)).sort((x, y) => x - y), l.menu_note || '']);
+  const sum = (ls, k, f) => ls.filter((l) => keyOf(l) === k).reduce((n, l) => n + (Number(l[f]) || 0), 0);
+  const lines = win.l.map((l) => ({ ...l, modifiers: l.modifiers || [] })); let added = false;
+  for (const k of new Set(lose.l.map(keyOf))) {
+    const q = sum(lose.l, k, 'qty') - sum(win.l, k, 'qty'); const kot = Math.max(0, sum(lose.l, k, 'kot_qty') - sum(win.l, k, 'kot_qty'));
+    const at = lines.find((l) => keyOf(l) === k);
+    if (q > 0) { added = true; if (at) { at.qty = Number(at.qty) + q; at.kot_qty = (Number(at.kot_qty) || 0) + kot; } else lines.push({ ...lose.l.find((l) => keyOf(l) === k), qty: q, kot_qty: Math.min(q, kot), menu_discount_value: '', discount_type: 'fixed' }); }
+  }
+  if (!added) return false;
+  const s = posSettings(); const h = win.h; const pct = h.sub_total_discount_type === 'percentage' && h.sub_total_discount_value && !String(h.sub_total_discount_value).endsWith('%');
+  const t = calc.totals({ lines: lines.map((l) => ({ ...l, discount: l.menu_discount_value || '', tax_information: (db.db.prepare('SELECT tax_information t FROM tbl_food_menus WHERE id=?').get(l.food_menu_id) || {}).t || '[]' })),
+    discount: pct ? h.sub_total_discount_value + '%' : h.sub_total_discount_value, charge: h.delivery_charge, tips: h.tips_amount }, s);
+  const top = ver(win);
+  db.saveSale({ ...h, total_items: lines.length, sub_total: t.subTotal, vat: t.vat, total_payable: t.payable, total_item_discount_amount: t.itemDiscount, sub_total_with_discount: t.subTotalWithDiscount,
+    sub_total_discount_amount: t.orderDiscount, total_discount_amount: t.totalDiscount, sale_vat_objects: JSON.stringify(t.vatObjects),
+    order_status: 1, sync_status: 'running', kitchen_sync: 'pending', server_hash: null, lan_ver: top.ver + 1, lan_till: 'merge', lan_base: `${top.ver}|${top.till || ''}` },
+  lines.map((l, i) => ({ ...l, tmp_qty: l.qty, menu_price_without_discount: t.lines[i].menu_price_without_discount, menu_price_with_discount: t.lines[i].menu_price_with_discount, menu_taxes: JSON.stringify(t.lines[i].taxes),
+    menu_discount_value: t.lines[i].menu_discount_value, discount_type: t.lines[i].discount_type, discount_amount: t.lines[i].discount_amount })), [], win.t);
+  log('order ' + no + ': the items of both tills were put together'); db.onOrder(no); kick();
+  return true;
+}
+function lanStatus() {
+  const on = store.cfg.lanOn !== false;
+  return { on, ready: !!(lan && lan.running), tills: lan ? lan.list() : [], error: (lan && lan.error) || '' };
+}
+function lanSettings() {
+  const code = cleanCode(store.sec.lanCode);
+  return { ...lanStatus(), code: code.replace(/(.{4})(?=.)/g, '$1-'), viaBackup: lanSecrets().some((x) => x.startsWith('backup:')), till: store.cfg.terminalCode, windows: process.platform === 'win32' };
+}
+// Windows asks for an administrator, then lets this app hear the other tills (this network only). A "block" that
+// Windows saved when someone pressed Cancel on its own question is removed, because it would win.
+function allowFirewall() {
+  if (process.platform !== 'win32') return { ok: false, error: 'Only needed on Windows' };
+  const exe = "'" + (process.env.PORTABLE_EXECUTABLE_FILE || process.execPath).replace(/'/g, "''") + "'";
+  const script = `$ErrorActionPreference='Stop'; $p=${exe};
+    Get-NetFirewallApplicationFilter -Program $p -ErrorAction SilentlyContinue | Get-NetFirewallRule | Where-Object { $_.Direction -eq 'Inbound' } | Remove-NetFirewallRule;
+    foreach ($t in 'TCP','UDP') { New-NetFirewallRule -DisplayName "Rojey POS tills ($t)" -Direction Inbound -Action Allow -Program $p -Protocol $t -RemoteAddress LocalSubnet -Profile Any | Out-Null }`;
+  const inner = Buffer.from(script, 'utf16le').toString('base64');
+  const outer = `try { $x = Start-Process powershell -Verb RunAs -WindowStyle Hidden -Wait -PassThru -ArgumentList '-NoProfile','-EncodedCommand','${inner}'; exit $x.ExitCode } catch { exit 99 }`;
+  return new Promise((resolve) => {
+    require('child_process').execFile('powershell.exe', ['-NoProfile', '-Command', outer], { windowsHide: true, timeout: 120000 }, (e) => {
+      log('firewall: ' + (e ? 'not changed (' + (e.code || e.message) + ')' : 'this app may hear the other tills'));
+      resolve(e ? { ok: false, error: 'Windows did not allow it. An administrator of this computer must press Yes.' } : { ok: true });
+    });
+  });
+}
+
+// ---------------------------------------------------------------------------------------------
+// An admin deletes an order or a finished sale: here, on the other tills, on the website and in the backup.
+function canDeleteSales() { return !!current && /^admin$/i.test(String(current.role || '')); }
+function deleteSale(saleNo, total) {
+  needUser();
+  if (!canDeleteSales()) throw new Error('Only a user with the role Admin can delete sales');
+  if (!saleNo) throw new Error('Sale not found');
+  const s = db.saleByNo(saleNo);
+  if (s && s.sync_status === 'running') { db.cancelSale(s.id); log('running order ' + saleNo + ' deleted by ' + current.name); }
+  else { db.deleteSale(saleNo, { userId: current.userId, name: current.name, total }); log('sale ' + saleNo + ' (' + (s ? s.total_payable : total) + ') deleted by ' + current.name); deleteTick().catch((e) => log('delete error ' + e.message)); }
+  send('running-changed', {}); kick(); pushStatus();
+  return { ok: true, online };
+}
+// A till that still had the sale could upload it again, so for 4 days the website and the backup are looked at again.
+const DELETE_AGAIN_MS = Number(process.env.ROJEY_DELETE_MS) || 90 * 1000;
+let deleting = false;
+async function deleteTick() {
+  if (deleting) return;
+  deleting = true;
+  try {
+    for (const d of db.deletesDue()) {
+      const row = db.saleByNo(d.sale_no);
+      if (row && sending.has(row.id)) continue;            // its upload is under way: right after it
+      const first = !d.web_at; const now = Date.now(); let wait = DELETE_AGAIN_MS; let error = '';
+      if (online) {
+        const acc = store.accountForUser(d.user_id); let r;
+        if (!acc || !usable(acc)) r = { state: 'error', text: (d.user_name || 'The admin') + ' must sign in on this till again' };
+        else if (!(await ensureSession(acc))) r = { state: 'error', text: 'The website refused the sign-in of ' + (acc.name || d.user_name) };
+        else r = await attempts(acc, (key) => server.removeSale(key, d.sale_no)).catch((e) => ({ state: 'error', text: e.message }));
+        if (r.state === 'ok') {
+          if (first || r.removed) log('sale ' + d.sale_no + (r.removed ? ' deleted on the website' : ' is not on the website'));
+          db.deleteUpdate(d.sale_no, { web_at: now, error: null });
+          if (!first && !r.removed) wait = DELETE_AGAIN_MS * 7;
+        } else { error = r.text || r.state; wait = Math.min(10 * 60 * 1000, 5000 * 2 ** Math.min(d.tries, 7)); log('delete on the website failed ' + d.sale_no + ': ' + error); }
+      } else wait = 2000;
+      if (backup && backup.enabled() && !bstate.running) {
+        try { await backup.deleteSale(d.sale_no, backupMeta(row || {})); db.deleteUpdate(d.sale_no, { backup_at: now }); }
+        catch (e) { if (online) log('delete in the backup failed ' + d.sale_no + ': ' + e.message); wait = Math.min(wait, 15000); }
+      } else if (backup && backup.enabled() && !d.backup_at) wait = Math.min(wait, 3000);
+      const cur = db.deletesWaiting().some((x) => x.sale_no === d.sale_no);
+      const needBackup = !!(backupCfg() || {}).enabled && !d.backup_at;
+      if (!cur && !needBackup && now - d.at > 4 * 86400000) { db.deleteForget(d.sale_no); continue; }
+      db.deleteUpdate(d.sale_no, { next: Date.now() + wait, tries: error ? d.tries + 1 : 0, ...(error ? { error: String(error).slice(0, 300) } : {}) });
+      if (first) pushStatus();
+    }
+  } finally { deleting = false; }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1056,6 +1206,19 @@ function registerIpc() {
   });
   h('print:retry', (id) => printer.retry(id));
   h('pos:printBill', (id) => { needUser(); need('bill', 'print bills'); const sale = db.saleById(id); if (!sale) throw new Error('Order not found'); printer.receipt({ ...withCustomer(sale), user_name: sale.sync_status === 'running' ? current.name : sale.user_name }, posSettings(), { bill: true }); return { ok: true }; });
+  h('sales:delete', (saleNo, total) => deleteSale(String(saleNo || ''), total));
+  // tills on this network
+  h('lan:get', () => { needAdmin(); return lanSettings(); });
+  h('lan:new-code', () => { needAdmin(); return { ok: true, code: newLanCode() }; });
+  h('lan:save', (input) => {
+    needAdmin();
+    const code = cleanCode(input && input.code);
+    if (code && code.length < WEAK) throw new Error('The code is too short. Press "Make a code", or copy it from another till.');
+    store.sec.lanCode = code; store.saveSecure(); store.saveConfig({ lanOn: !!(input && input.on) });
+    applyLan(); pushStatus();
+    return { ok: true, ...lanSettings() };
+  });
+  h('lan:firewall', () => { needAdmin(); return allowFirewall(); });
   h('sales:list', (f) => { needAdmin(); return db.listSales(f || {}); });
   h('sync:now', async () => { needUser(); await Promise.all([syncAll(), backupAll().catch((e) => log('backup error ' + e.message))]); return statusPayload(); });
   // backup server (admin)
@@ -1108,6 +1271,7 @@ function registerIpc() {
     }
     patch.keepSyncedDays = Math.max(0, Math.min(60, Number(patch.keepSyncedDays != null ? patch.keepSyncedDays : store.cfg.keepSyncedDays) || 0));
     store.saveConfig(patch);
+    applyLan();
     applyBackupCfg();          // a new website address pauses the old website's backup login
     setTimeout(probe, 10);
     return { ok: true };
@@ -1208,9 +1372,10 @@ function splitPay(input) {
     if (q > 0) partLines.push({ ...base, qty: q, discount: share(q), kot_qty: Math.min(q, sent) });
     if (Number(l.qty) - q > 0) restLines.push({ ...base, id: l.id, qty: Number(l.qty) - q, discount: share(Number(l.qty) - q), kot_qty: Math.max(0, sent - q) });
   }
-  if (!partLines.length) throw new Error('Pick at least one item for this bill');
-  const n = db.db.prepare('SELECT COUNT(*) AS c FROM tbl_sales WHERE sale_no LIKE ?').get(parent.sale_no + '-%').c + 1;
-  const splitNo = parent.sale_no + '-' + String(n).padStart(2, '0');
+  if (!partLines.length) throw new Error('This order was changed on another till. Open the split bill again.');
+  const n = db.splitCount(parent) + 1;
+  // an order placed on another till: this till's code is added, so two tills can never give two bills one number
+  const splitNo = parent.sale_no + '-' + (parent.origin === 'server' ? n + store.cfg.terminalCode : String(n).padStart(2, '0'));
   const common = { orderType: parent.order_type, customerId: parent.customer_id, customerName: parent.customer_name, waiterId: parent.waiter_id, waiterName: parent.waiter_name };
   const r = saveOrder({ ...common, action: 'pay', splitNo, tableName: parent.orders_table_text || '', lines: partLines, payments: input.payments, given: input.given });
   const tbl = parent.tables && parent.tables[0];
@@ -1218,7 +1383,7 @@ function splitPay(input) {
     const disc = parent.sub_total_discount_type === 'percentage' && parent.sub_total_discount_value && !String(parent.sub_total_discount_value).endsWith('%') ? parent.sub_total_discount_value + '%' : (parent.sub_total_discount_value || '');
     const { header, detailRows, table } = buildSale({ ...common, tableId: tbl ? tbl.table_id : parent.table_id, tableName: parent.orders_table_text || '', persons: tbl ? tbl.persons : 1,
       discount: disc, charge: Number(parent.delivery_charge) ? String(parent.delivery_charge) : '', tips: Number(parent.tips_amount) ? String(parent.tips_amount) : '', lines: restLines }, parent);
-    db.saveSale({ ...header, order_status: 1, sync_status: 'running', paid_amount: 0, due_amount: 0, kitchen_sync: 'pending', server_hash: null, kot_count: parent.kot_count }, detailRows, [], table);
+    db.saveSale({ ...header, order_status: 1, sync_status: 'running', paid_amount: 0, due_amount: 0, kitchen_sync: 'pending', server_hash: null, kot_count: parent.kot_count, split_count: n }, detailRows, [], table, { mine: true });
   } else {
     db.closeSplitParent(parent.id);
   }
@@ -1250,7 +1415,7 @@ function backupCfg() { return store.sec.backup || null; }
 // A login that came from one website belongs to that website. After the website address changes, sales wait
 // here until the new website's own login arrives, so new sales never go into the old shop's database.
 function backupPaused() { const c = backupCfg(); return !!(c && c.enabled && c.source === 'web' && c.site !== store.cfg.baseUrl); }
-function applyBackupCfg() { backup.configure(backupPaused() ? { ...backupCfg(), enabled: false } : backupCfg()); }
+function applyBackupCfg() { applyLan(); backup.configure(backupPaused() ? { ...backupCfg(), enabled: false } : backupCfg()); }
 function useBackupCfg(c, why) {
   store.sec.backup = c; store.saveSecure(); applyBackupCfg(); bstate.retryAt = 0; bstate.lastError = '';
   log('backup server ' + (c.enabled ? 'on: ' + (c.sshHost ? c.sshUser + '@' + c.sshHost + ':' + c.sshPort + ' -> ' : '') + c.dbName : 'off') + ' (' + why + ')');
@@ -1469,7 +1634,8 @@ async function webSales(f) {
   } else error = 'No internet: showing this computer only';
   const seen = new Set(web.map((w) => w.sale_no));
   const rows = [...local.filter((l) => !seen.has(l.sale_no)).map((l) => ({ sale_no: l.sale_no, date_time: l.date_time, type: l.order_type, customer: l.customer_name, total: l.total_payable, payments: '', user: l.user_name, where: 'This till, waiting to upload' })), ...web];
-  return { rows, error, at: Date.now() };
+  // deleted here a moment ago, and the website's list was read before that
+  return { rows: rows.filter((x) => (db.closed(x.sale_no) || {}).state !== 'deleted'), error, deletes: db.deletesWaiting().map((d) => ({ sale_no: d.sale_no, error: d.error || '' })), canDelete: canDeleteSales(), at: Date.now() };
 }
 function parseWebSaleRow(a) {
   if (!Array.isArray(a) || a.length < 9) return null;
@@ -1484,6 +1650,13 @@ app.whenReady().then(() => {
   fs.mkdirSync(dir, { recursive: true });
   store = new Store(dir, safeStorage);
   db = new Db(path.join(dir, 'rojey-pos.db'));
+  db.till = store.cfg.tillId; db.onOrder = (no) => { if (lan) setImmediate(() => lan.changed(no)); };
+  lan = new Lan({
+    db, log, id: store.cfg.tillId, name: require('os').hostname(), version: app.getVersion(),
+    code: () => store.cfg.terminalCode, setCode: (c) => store.saveConfig({ terminalCode: c }),
+    onChange: (x) => { lanModified.push(...x.modified); clearTimeout(lanTimer); lanTimer = setTimeout(() => { send('running-changed', { modified: lanModified.splice(0) }); pushStatus(); kick(); }, 40); },
+    onConflict: (no, mine, theirs, kept) => { const merged = mine && theirs && mergeOrders(no, mine, theirs); send('order-conflict', { saleNo: no, merged, closed: !mine && !kept, kept: !!kept }); }, onResend: () => kick(), onPeers: () => pushStatus(),
+  });
   server = new Server(() => store.cfg.baseUrl, log);
   backup = new Backup(log); applyBackupCfg();
   printer = new Printer(() => store.cfg, log, (e) => send('print-error', e));
@@ -1502,6 +1675,7 @@ app.whenReady().then(() => {
   // changes made on the website (menu, prices, tables, users, permissions) arrive by themselves
   setInterval(() => { if (current && online && Date.now() - db.get('last_pull', 0) > MASTER_PULL_MS - 1000) backgroundPull(); }, Math.min(MASTER_PULL_MS, 30000));
   setInterval(shareRunning, 1000);
+  setInterval(() => deleteTick().catch((e) => log('delete error ' + e.message)), 2000);
   setInterval(runningTick, 500);
   setInterval(() => { if (!state.syncing) verifyUploads().catch((e) => log('upload check failed: ' + e.message)); }, 10000);
   setInterval(pushStatus, 5000);

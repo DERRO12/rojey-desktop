@@ -80,6 +80,12 @@ CREATE INDEX IF NOT EXISTS ot_sale ON tbl_orders_table(sale_id);
 CREATE TABLE IF NOT EXISTS rj_kot_log (id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL, sale_id INTEGER, sale_no TEXT,
   kitchen TEXT, printers TEXT, lines_json TEXT, html TEXT, reprint INTEGER DEFAULT 0, user_name TEXT);
 CREATE INDEX IF NOT EXISTS rj_kot_log_sale ON rj_kot_log(sale_no);
+-- orders that are finished, so a till that was away never brings one back (see src/lan.js)
+CREATE TABLE IF NOT EXISTS rj_closed (sale_no TEXT PRIMARY KEY, state TEXT NOT NULL,   -- paid | split | deleted | cancelled | gone
+  ver INTEGER NOT NULL DEFAULT 0, till TEXT, at INTEGER NOT NULL);
+-- finished sales an admin deleted here: still to be taken off the website and the backup
+CREATE TABLE IF NOT EXISTS rj_deletes (sale_no TEXT PRIMARY KEY, user_id INTEGER, user_name TEXT, total REAL, at INTEGER NOT NULL,
+  web_at INTEGER, backup_at INTEGER, next INTEGER NOT NULL DEFAULT 0, tries INTEGER NOT NULL DEFAULT 0, error TEXT);
 CREATE TABLE IF NOT EXISTS rj_sync_log (id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL, sale_no TEXT, result TEXT, message TEXT);
 `;
 
@@ -91,6 +97,14 @@ const pad = (n) => String(n).padStart(2, '0');
 function nowDateTime(d = new Date()) {
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
 }
+
+// what tills tell each other about a running order (never how far its upload is: each till keeps that for itself)
+const LAN_HEADER = ['sale_no', 'customer_id', 'customer_name', 'total_items', 'sub_total', 'vat', 'total_payable', 'table_id', 'total_item_discount_amount',
+  'sub_total_with_discount', 'sub_total_discount_amount', 'total_discount_amount', 'charge_type', 'delivery_charge', 'tips_amount', 'sub_total_discount_value',
+  'sub_total_discount_type', 'sale_date', 'date_time', 'order_time', 'user_id', 'user_name', 'waiter_id', 'waiter_name', 'outlet_id', 'company_id', 'order_type',
+  'counter_id', 'sale_vat_objects', 'random_code', 'orders_table_text', 'token_number', 'kot_count', 'split_count'];
+const LAN_LINE = ['food_menu_id', 'menu_name', 'qty', 'tmp_qty', 'menu_price_without_discount', 'menu_price_with_discount', 'menu_unit_price', 'menu_taxes',
+  'menu_discount_value', 'discount_type', 'menu_note', 'discount_amount', 'item_type', 'user_id', 'outlet_id', 'is_free_item', 'kitchen_id', 'kitchen_name', 'kot_qty'];
 
 class Db {
   constructor(file) {
@@ -107,6 +121,11 @@ class Db {
     add('tbl_customers', 'phone', 'TEXT');
     // backup server (2.7): which version of the sale the backup database has
     add('tbl_sales', 'backup_ver', 'INTEGER'); add('tbl_sales', 'backup_attempts', 'INTEGER DEFAULT 0'); add('tbl_sales', 'backup_error', 'TEXT'); add('tbl_sales', 'backup_at', 'INTEGER');
+    // 2.10: which version of the order this is, who made it, and the version it was made from
+    add('tbl_sales', 'lan_ver', 'INTEGER NOT NULL DEFAULT 0'); add('tbl_sales', 'lan_till', 'TEXT'); add('tbl_sales', 'lan_base', 'TEXT');
+    add('tbl_sales', 'web_base', 'TEXT');            // the website's version (hash) this one replaces
+    add('tbl_sales', 'split_count', 'INTEGER DEFAULT 0');
+    this.till = ''; this.onOrder = () => {};         // set by main.js: this till's id, and who to tell about changes
     this.cols = {};
     for (const t of [...MASTER_TABLES, 'tbl_sales', 'tbl_sales_details', 'tbl_sales_details_modifiers', 'tbl_sale_payments', 'tbl_orders_table']) {
       this.cols[t] = this.db.prepare(`PRAGMA table_info(${t})`).all().map((c) => c.name);
@@ -165,7 +184,9 @@ class Db {
   pendingCustomers() { return this.db.prepare('SELECT * FROM tbl_customers WHERE rj_pending=1 ORDER BY id').all(); }
   // the website gave the new customer its number: use it everywhere
   customerSynced(oldId, newId) {
+    const open = Number(oldId) !== Number(newId) ? this.db.prepare("SELECT id, sale_no FROM tbl_sales WHERE customer_id=? AND sync_status='running'").all(String(oldId)) : [];
     this.tx(() => {
+      for (const o of open) this._touch(o.id);
       if (Number(oldId) !== Number(newId)) {
         this.db.prepare('DELETE FROM tbl_customers WHERE id=?').run(newId);
         this.db.prepare('UPDATE tbl_customers SET id=? WHERE id=?').run(newId, oldId);
@@ -173,6 +194,7 @@ class Db {
       }
       this.db.prepare('UPDATE tbl_customers SET rj_pending=0 WHERE id=?').run(newId);
     });
+    for (const o of open) this.onOrder(o.sale_no);
   }
 
   upsert(table, row) {
@@ -230,14 +252,17 @@ class Db {
 
   // Save a whole order (header + lines + modifiers + payments + table) in one transaction.
   // `sale` is the header (tbl_sales columns), `lines` carry their own modifiers array.
-  saveSale(sale, lines, payments, table) {
-    return this.tx(() => {
+  // opts.mine: a change made on this till (gets a new version number and goes to the other tills)
+  // opts.close: the order is finished with this save ('paid')
+  saveSale(sale, lines, payments, table, opts = {}) {
+    const id = this.tx(() => {
       const now = Date.now();
       let existing = sale.sale_no ? this.db.prepare('SELECT * FROM tbl_sales WHERE sale_no=?').get(sale.sale_no) : null;
       if (existing && existing.sync_status === 'synced' && sale.sync_status !== 'synced') {
         // An already uploaded order is being changed again: upload it again (push_online updates by sale_no).
       }
       const header = this._clean('tbl_sales', { ...sale, updated_at: now });
+      if (opts.mine) Object.assign(header, this._nextVersion(existing));
       let id;
       if (existing) {
         id = existing.id;
@@ -273,9 +298,146 @@ class Db {
         this.db.prepare('INSERT INTO tbl_orders_table (persons, booking_time, sale_id, sale_no, outlet_id, table_id) VALUES (?,?,?,?,?,?)')
           .run(Number(table.persons) || 1, nowDateTime(), id, sale.sale_no, sale.outlet_id || null, table.table_id);
       }
+      if (opts.close) this._close(sale.sale_no, opts.close, existing ? existing.lan_ver : 0, this.till);
       return id;
     });
+    if (opts.mine || opts.close) this.onOrder(sale.sale_no);
+    return id;
   }
+
+  // ---- order versions (shared with the other tills, see src/lan.js) --------------------------
+  _nextVersion(row) {
+    return { lan_ver: (row ? Number(row.lan_ver) || 0 : 0) + 1, lan_till: this.till, lan_base: row ? `${Number(row.lan_ver) || 0}|${row.lan_till || ''}` : '', ...(row && row.server_hash ? { web_base: row.server_hash } : {}) };
+  }
+  // call inside a transaction
+  _touch(id) {
+    const row = this.db.prepare('SELECT lan_ver, lan_till, server_hash FROM tbl_sales WHERE id=?').get(id); if (!row) return;
+    const v = this._nextVersion(row); const k = Object.keys(v);
+    this.db.prepare(`UPDATE tbl_sales SET ${k.map((c) => c + '=?').join(', ')} WHERE id=?`).run(...k.map((c) => v[c]), id);
+  }
+  // paid, split and deleted are final; cancelled and gone only end the versions that existed then
+  // (an order changed on another till at the same moment stays open there)
+  _close(saleNo, state, ver, till) {
+    const RANK = { gone: 0, cancelled: 0, split: 1, paid: 2, deleted: 3 };
+    if (!(state in RANK)) return false;
+    const t = this.closed(saleNo); ver = Number(ver) || 0;
+    if (t && (RANK[t.state] > RANK[state] || (RANK[t.state] === RANK[state] && Number(t.ver) >= ver))) return false;
+    this.db.prepare('INSERT INTO rj_closed (sale_no, state, ver, till, at) VALUES (?,?,?,?,?) ON CONFLICT(sale_no) DO UPDATE SET state=excluded.state, ver=excluded.ver, till=excluded.till, at=excluded.at')
+      .run(saleNo, state, ver, till || '', Date.now());
+    return true;
+  }
+  closed(saleNo) { return this.db.prepare('SELECT * FROM rj_closed WHERE sale_no=?').get(saleNo) || null; }
+  static ends(t, ver) { return !!t && (t.state === 'paid' || t.state === 'split' || t.state === 'deleted' || Number(ver || 0) <= Number(t.ver)); }
+  static newer(a, b) { return a.ver !== b.ver ? a.ver > b.ver : String(a.till || '') > String(b.till || ''); }
+  // how many parts of this order were already paid as split bills (on any till), for the next part's number
+  splitCount(parent) {
+    const like = parent.sale_no.replace(/[\\%_]/g, '\\$&') + '-%';
+    return Math.max(Number(parent.split_count) || 0, this.db.prepare("SELECT COUNT(*) n FROM tbl_sales WHERE sale_no LIKE ? ESCAPE '\\'").get(like).n);
+  }
+
+  // what this till has, in short: running orders with their version, and orders finished since `ms`
+  lanDigest(ms) {
+    return {
+      o: this.db.prepare("SELECT sale_no, lan_ver, lan_till FROM tbl_sales WHERE sync_status='running' AND (origin IS NULL OR origin != 'server' OR lan_ver > 0)").all().map((r) => [r.sale_no, Number(r.lan_ver) || 0, r.lan_till || '']),
+      c: this.db.prepare('SELECT sale_no, state, ver, till FROM rj_closed WHERE at >= ?').all(ms).map((r) => [r.sale_no, r.state, Number(r.ver), r.till || '']),
+    };
+  }
+  // would this version from another till be used here?
+  lanWants(no, ver, till) {
+    if (Db.ends(this.closed(no), ver)) return false;
+    const ex = this.db.prepare('SELECT sync_status, lan_ver, lan_till FROM tbl_sales WHERE sale_no=?').get(no);
+    if (!ex) return true;
+    if (ex.sync_status === 'running') return Db.newer({ ver, till }, { ver: Number(ex.lan_ver) || 0, till: ex.lan_till });
+    return ex.sync_status === 'cancelled' && ver > (Number(ex.lan_ver) || 0);
+  }
+  // an order that is finished here although another till still has it open: what to tell that till
+  lanEnded(no, ver) {
+    let c = this.closed(no);
+    if (!c) {
+      const ex = this.db.prepare("SELECT id, lan_ver FROM tbl_sales WHERE sale_no=? AND order_status=3 AND sync_status IN ('pending','synced')").get(no);
+      if (!ex) return null;
+      this.tx(() => this._close(no, 'paid', ex.lan_ver, this.till)); c = this.closed(no);
+    }
+    return Db.ends(c, ver) ? [c.sale_no, c.state, Number(c.ver), c.till || ''] : null;
+  }
+  lanOrder(no) {
+    const s = this.saleByNo(no);
+    if (!s || s.sync_status !== 'running') return null;
+    const h = {}; for (const k of LAN_HEADER) if (s[k] !== undefined && s[k] !== null) h[k] = s[k];
+    // a customer added on this till and not on the website yet has no number another till could use
+    if (Number(h.customer_id) < 0) h.customer_id = '1';
+    return { h, ver: Number(s.lan_ver) || 0, till: s.lan_till || '', base: s.lan_base || '', web: s.web_base || '',
+      l: s.lines.map((l) => { const o = {}; for (const k of LAN_LINE) if (l[k] !== undefined && l[k] !== null) o[k] = l[k]; o.modifiers = l.modifiers; return o; }),
+      t: s.tables[0] ? { table_id: s.tables[0].table_id, persons: s.tables[0].persons } : null };
+  }
+  // A running order as another till has it. Only running orders are ever written: a sale paid here is never touched.
+  // Returns { result: 'new'|'changed'|'old'|'closed'|'clash', conflict }
+  lanApply(o) {
+    const no = String((o && o.h && o.h.sale_no) || '');
+    if (!no || !Array.isArray(o.l) || !o.l.length) return { result: 'bad' };
+    const ver = Number(o.ver) || 0; const till = String(o.till || '');
+    const ex = this.db.prepare('SELECT * FROM tbl_sales WHERE sale_no=?').get(no);
+    if (ex && ex.random_code && o.h.random_code && ex.random_code !== o.h.random_code) return { result: 'clash' };
+    const mine = ex && ex.sync_status === 'running' ? { ver: Number(ex.lan_ver) || 0, till: ex.lan_till || '' } : null;
+    const wants = this.lanWants(no, ver, till);
+    const [bv, bt] = String(o.base || '0|').split('|');
+    // changed on two tills at once: neither version was made from the other
+    const conflict = !!mine && mine.ver > 0 && !(mine.ver === ver && mine.till === till) && (wants ? Number(bv) < mine.ver || (Number(bv) === mine.ver && bt !== mine.till) : ver === mine.ver);
+    if (!wants) return { result: this.closed(no) ? 'closed' : 'old', conflict };
+    const h = {}; for (const k of LAN_HEADER) if (o.h[k] !== undefined) h[k] = o.h[k];
+    this.saveSale({
+      ...h, sale_no: no, lan_ver: ver, lan_till: till, lan_base: o.base || '', web_base: o.web || (ex && ex.web_base) || null,
+      order_status: 1, sync_status: 'running', del_status: 'Live', paid_amount: 0, due_amount: 0,
+      origin: ex ? ex.origin : 'server', server_hash: ex ? ex.server_hash : null,
+      // a change of ours still on its way to the website: this newer version goes instead
+      kitchen_sync: ex && ex.sync_status === 'running' && ex.kitchen_sync === 'pending' ? 'pending' : 'done',
+    }, o.l.map((l) => { const d = {}; for (const k of LAN_LINE) if (l[k] !== undefined) d[k] = l[k]; d.modifiers = Array.isArray(l.modifiers) ? l.modifiers : []; return d; }), [], o.t);
+    return { result: mine ? 'changed' : 'new', conflict };
+  }
+  // An order another till finished. Returns { closed, conflict, keep }; keep: this till's own order that should go on.
+  lanClose(no, state, ver, till) {
+    no = String(no || ''); ver = Number(ver) || 0;
+    const ex = this.db.prepare('SELECT id, sync_status, lan_ver, lan_till, origin FROM tbl_sales WHERE sale_no=?').get(no);
+    const t = { state, ver }; const running = !!ex && ex.sync_status === 'running';
+    // the website stopped listing it, but it was placed here and is not paid: a sale is never dropped like that
+    if (state === 'gone' && running && ex.origin !== 'server') { if (Db.ends(t, ex.lan_ver)) { this.tx(() => this._touch(ex.id)); this.onOrder(no); } return { keep: true }; }
+    return this.tx(() => {
+      const fresh = this._close(no, state, ver, till);
+      if (!ex) return { closed: false, fresh };
+      if (running && Db.ends(t, ex.lan_ver)) {
+        this.db.prepare("UPDATE tbl_sales SET sync_status='cancelled', del_status=?, kitchen_sync=NULL, updated_at=? WHERE id=?").run(state === 'deleted' ? 'Deleted by admin' : 'Closed elsewhere', Date.now(), ex.id);
+        return { closed: true, fresh, conflict: state !== 'deleted' && (Number(ex.lan_ver) || 0) > ver };
+      }
+      // the cancel crossed with a change here: warn and share again once, not every time the tills compare lists
+      if (running) return fresh ? { closed: false, fresh, conflict: true, resend: ex.id } : { closed: false, fresh };
+      if (state === 'deleted' && (ex.sync_status === 'pending' || ex.sync_status === 'synced')) { this._dropSale(ex.id); return { closed: true, fresh, deleted: true }; }
+      return { closed: false, fresh };
+    });
+  }
+  // share it with the website again (used when a cancel on another till crossed with a change here)
+  resend(id) { this.db.prepare("UPDATE tbl_sales SET kitchen_sync='pending', updated_at=? WHERE id=? AND sync_status='running'").run(Date.now(), id); }
+
+  // ---- finished sales an admin deletes ---------------------------------------------------------
+  // The row stays on this computer, marked deleted, until the normal clean-up.
+  _dropSale(id) {
+    this.db.prepare("UPDATE tbl_sales SET sync_status='cancelled', del_status='Deleted by admin', kitchen_sync=NULL, updated_at=? WHERE id=?").run(Date.now(), id);
+  }
+  deleteSale(saleNo, by) {
+    this.tx(() => {
+      const ex = this.db.prepare('SELECT id, lan_ver, total_payable FROM tbl_sales WHERE sale_no=?').get(saleNo);
+      if (ex) this._dropSale(ex.id);
+      this._close(saleNo, 'deleted', ex ? ex.lan_ver : 0, this.till);
+      this.db.prepare('INSERT INTO rj_deletes (sale_no, user_id, user_name, total, at) VALUES (?,?,?,?,?) ON CONFLICT(sale_no) DO UPDATE SET user_id=excluded.user_id, user_name=excluded.user_name, at=excluded.at, web_at=NULL, backup_at=NULL, next=0, tries=0, error=NULL')
+        .run(saleNo, by.userId, by.name || '', ex ? ex.total_payable : Number(by.total) || 0, Date.now());
+    });
+    this.onOrder(saleNo);
+  }
+  // deleted by an admin on another till (learned from the backup database)
+  deletedElsewhere(saleNo) { return this.lanClose(saleNo, 'deleted', 0, ''); }
+  deletesDue(now = Date.now()) { return this.db.prepare('SELECT * FROM rj_deletes WHERE next <= ? ORDER BY at').all(now); }
+  deletesWaiting() { return this.db.prepare('SELECT * FROM rj_deletes WHERE web_at IS NULL ORDER BY at').all(); }
+  deleteUpdate(saleNo, f) { const k = Object.keys(f); this.db.prepare(`UPDATE rj_deletes SET ${k.map((x) => x + '=?').join(', ')} WHERE sale_no=?`).run(...k.map((x) => f[x]), saleNo); }
+  deleteForget(saleNo) { this.db.prepare('DELETE FROM rj_deletes WHERE sale_no=?').run(saleNo); }
 
   saleById(id) {
     const s = this.db.prepare('SELECT * FROM tbl_sales WHERE id=?').get(id);
@@ -305,10 +467,15 @@ class Db {
   }
 
   cancelSale(id) {
-    const s = this.db.prepare('SELECT kitchen_sync, kitchen_synced_at, origin FROM tbl_sales WHERE id=?').get(id);
-    const shared = s && (s.kitchen_synced_at || s.origin === 'server');
-    this.db.prepare(`UPDATE tbl_sales SET sync_status='cancelled', del_status='Deleted', kitchen_sync=?, updated_at=? WHERE id=? AND sync_status='running'`)
-      .run(shared ? 'cancel' : null, Date.now(), id);
+    const s = this.db.prepare('SELECT sale_no, lan_ver, sync_status, kitchen_sync, kitchen_synced_at, origin FROM tbl_sales WHERE id=?').get(id);
+    if (!s || s.sync_status !== 'running') return;
+    const shared = s.kitchen_synced_at || s.origin === 'server';
+    this.tx(() => {
+      this.db.prepare(`UPDATE tbl_sales SET sync_status='cancelled', del_status='Deleted', kitchen_sync=?, updated_at=? WHERE id=? AND sync_status='running'`)
+        .run(shared ? 'cancel' : null, Date.now(), id);
+      this._close(s.sale_no, 'cancelled', s.lan_ver, this.till);
+    });
+    this.onOrder(s.sale_no);
   }
 
   // ---- running orders shared with the website (tbl_kitchen_sales there) ---------------------
@@ -317,10 +484,13 @@ class Db {
   }
   // a running order whose items were all paid as split bills: closed here, and taken off the website
   closeSplitParent(id) {
+    const s = this.db.prepare('SELECT sale_no, lan_ver FROM tbl_sales WHERE id=?').get(id);
     this.tx(() => {
+      this._close(s.sale_no, 'split', s.lan_ver, this.till);
       this.db.prepare("UPDATE tbl_sales SET sync_status='cancelled', del_status='Split', kitchen_sync='delete', updated_at=? WHERE id=?").run(Date.now(), id);
       this.db.prepare('DELETE FROM tbl_orders_table WHERE sale_id=?').run(id);
     });
+    this.onOrder(s.sale_no);
   }
   kitchenDone(id, updatedAt, state) {
     // server_hash is cleared: the website now holds this till's version, and the next pull adopts its hash
@@ -336,8 +506,12 @@ class Db {
   // give a running order to another person (waiter, or the person responsible for it)
   assignSale(id, fields) {
     const keys = Object.keys(fields);
-    this.db.prepare(`UPDATE tbl_sales SET ${keys.map((k) => k + '=?').join(', ')}, kitchen_sync='pending', server_hash=NULL, updated_at=? WHERE id=? AND sync_status='running'`)
-      .run(...keys.map((k) => fields[k]), Date.now(), id);
+    this.tx(() => {
+      this._touch(id);
+      this.db.prepare(`UPDATE tbl_sales SET ${keys.map((k) => k + '=?').join(', ')}, kitchen_sync='pending', server_hash=NULL, updated_at=? WHERE id=? AND sync_status='running'`)
+        .run(...keys.map((k) => fields[k]), Date.now(), id);
+    });
+    this.onOrder((this.db.prepare('SELECT sale_no FROM tbl_sales WHERE id=?').get(id) || {}).sale_no);
   }
   setServerHash(id, hash) {
     this.db.prepare('UPDATE tbl_sales SET server_hash=? WHERE id=?').run(hash, id);
@@ -351,8 +525,12 @@ class Db {
   runningSaleNos() {
     return this.db.prepare("SELECT sale_no, origin, kitchen_sync, server_hash, user_id FROM tbl_sales WHERE sync_status='running'").all();
   }
-  closedElsewhere(saleNo) {
-    this.db.prepare("UPDATE tbl_sales SET sync_status='cancelled', del_status='Closed elsewhere', kitchen_sync=NULL, updated_at=? WHERE sale_no=? AND sync_status='running' AND (kitchen_sync IS NULL OR kitchen_sync='done')").run(Date.now(), saleNo);
+  // state 'paid': the website has the sale; 'gone': the website does not list the order any more
+  closedElsewhere(saleNo, state) {
+    const ex = this.db.prepare('SELECT lan_ver FROM tbl_sales WHERE sale_no=?').get(saleNo);
+    const n = this.db.prepare("UPDATE tbl_sales SET sync_status='cancelled', del_status='Closed elsewhere', kitchen_sync=NULL, updated_at=? WHERE sale_no=? AND sync_status='running' AND (kitchen_sync IS NULL OR kitchen_sync='done')").run(Date.now(), saleNo).changes;
+    if (n && state) { this.tx(() => this._close(saleNo, state, ex && ex.lan_ver, '')); this.onOrder(saleNo); }
+    return n;
   }
 
   pendingSales(limit = 20) {
@@ -447,6 +625,7 @@ class Db {
         this.db.prepare('DELETE FROM tbl_orders_table WHERE sale_id=?').run(id);
         this.db.prepare('DELETE FROM tbl_sales WHERE id=?').run(id);
       }
+      this.db.prepare('DELETE FROM rj_closed WHERE at < ?').run(Date.now() - 30 * 86400000);
       return ids.length;
     });
   }

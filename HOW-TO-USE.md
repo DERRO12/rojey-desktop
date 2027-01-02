@@ -1,4 +1,4 @@
-# Rojey POS 2.9.1: how to use
+# Rojey POS 2.10.0: how to use
 
 Rojey POS 2.5 is a till program for Windows. It has its own database, so it keeps working when there is no internet. It sends everything to your website (pos.rojeycreamery.com) by itself when the internet is back. Nothing on the website needs to change.
 
@@ -77,6 +77,31 @@ Like the website: select a running order and press **Split Bill** (or open *Orde
 4. When nothing is left, the order closes, here and on the website.
 
 Items the kitchen already has are not sent to the kitchen again.
+
+## Tills share orders directly (2.10.0)
+
+Tills on the **same shop network** and the **same website and outlet** find each other by themselves and send running orders straight to each other, usually in well under a second, even with no internet. The website and the backup still get every order as before, and tills on another network still get them through the website.
+
+- **Nothing to set up** when the tills have the backup server login (Settings > 6): they use it to recognise each other. Otherwise an admin opens **Settings > 7. Other tills on this network**, presses **Make a code** on one till, and types the same code on the others.
+- **Windows firewall:** when Windows asks whether Rojey POS may use the network, press **Allow**. If tills do not find each other, press the firewall button in Settings > 7 and answer Yes (it needs an administrator of the computer). Some guest Wi-Fi networks keep computers apart; use the shop's normal network.
+- The status button shows how many tills are connected, for example **2 tills**.
+- **Paid, cancelled, split or changed** on one till shows on the others at once. An order paid on one till cannot be paid again on another.
+- **Changed on two tills at the same moment:** the items of both are kept and the till says so. Open the order and check it. If one till cancelled it while another changed it, it stays open.
+- A till that was off gets what it missed when it starts.
+- Red **Own orders only** means this till has no other till to hear from and no cashier sign-in, so it sees only the signed-in person's orders. Sign in once on it as a cashier, or connect it to the other tills.
+
+All the tills need 2.10.0 to share directly. Older versions keep working through the website.
+
+## Deleting an order or a finished sale (admin)
+
+Only a user with the role **Admin** can do this.
+
+- **Running order:** select it and press **Cancel Order**, as before.
+- **Finished sale:** open **Sales** and press **Delete** next to the sale.
+
+It is taken off this till, the other tills, the website and every report. With no internet it goes from the till at once and from the website when the internet is back. **It cannot be undone.** The backup database keeps the sale marked as deleted, so it can still be looked up there.
+
+Delete finished sales here, not on the website's own page: a sale deleted only on the website looks like a lost sale to the till that sold it, and that till sends it again (for 3 days).
 
 ## No sale is ever lost (2.8.0)
 

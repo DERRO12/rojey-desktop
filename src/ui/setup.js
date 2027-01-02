@@ -135,6 +135,31 @@
     if (r.warning) { $('#bkMsg').textContent = 'Saved, but not working yet: ' + r.warning; return toast('Saved, but not working yet', 'error', 6000); }
     toast('Backup server taken from the website', 'success');
   };
+  // ------------------------------------------------------------------ other tills on this network (admin)
+  function lanShow(r, form) {
+    const t = r.tills || [];
+    $('#lanMsg').innerHTML = !r.on ? 'Off. Orders reach the other tills through the website only.'
+      : r.error ? '<span class="rj-bad">' + esc(r.error) + '</span>'
+      : !r.ready ? '<span class="rj-bad">Not started: this till has no secret yet. Set up the backup server (section 6), or type the same tills code on every till.</span>'
+      : t.length ? 'Connected to <b>' + t.length + '</b>: ' + t.map((x) => `${esc(x.name)} (${esc(x.host)}, version ${esc(x.version)})`).join(', ') + '.'
+      : 'Looking for other tills. None found yet: check that they are on this same network, run this version, and press the firewall button on each.';
+    $('#lanHow').textContent = r.viaBackup ? 'This till proves itself with the backup login, so no code is needed for tills that have the same backup server.' : 'This till has no backup login, so it needs the same tills code as the others.';
+    $('#lanFw').style.display = r.windows ? '' : 'none';
+    if (form) { $('#lanOn').checked = r.on; $('#lanCode').value = r.code || ''; }
+  }
+  async function lanLoad(form) {
+    if (!data || !data.isAdmin) return;
+    const r = await api.call('lan:get'); if (!r || r.ok === false) return;
+    $('#lanSec').style.display = ''; lanShow(r, form);
+  }
+  $('#lanNew').onclick = async () => { const r = await api.call('lan:new-code'); if (r && r.code) { $('#lanCode').value = r.code; toast('Press Save, then type this code on the other tills', 'info', 5000); } };
+  $('#lanSave').onclick = async () => {
+    const r = await api.call('lan:save', { on: $('#lanOn').checked, code: $('#lanCode').value });
+    if (!r || r.ok === false) return toast((r && r.error) || 'Not saved', 'error', 6000);
+    lanShow(r, true); toast('Saved');
+  };
+  $('#lanFw').onclick = async () => { toast('Windows asks for permission: press Yes', 'info', 5000); const r = await api.call('lan:firewall'); toast(r && r.ok ? 'This till may now hear the other tills' : (r && r.error) || 'Not changed', r && r.ok ? 'success' : 'error', 6000); };
+  setInterval(() => lanLoad(false), 3000);
   $('#bkTest').onclick = async () => {
     $('#bkMsg').textContent = 'Connecting...';
     const r = await api.call('backup:test', bkCollect());
@@ -152,5 +177,5 @@
 
   $('#back').onclick = () => api.call('setup:done');
   $('#logs').onclick = (e) => { e.preventDefault(); api.call('app:logs'); };
-  load().then(bkLoad);
+  load().then(() => { bkLoad(); lanLoad(true); });
 })();

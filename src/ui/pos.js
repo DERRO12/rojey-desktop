@@ -545,7 +545,7 @@
     const s = await api.call('pos:get', id);
     if (!s || s.ok === false) return toast('Order not found', 'error');
     order = {
-      saleId: s.id, saleNo: s.sale_no, orderType: Number(s.order_type) || 1, tableId: s.tables[0] ? s.tables[0].table_id : (s.table_id || null),
+      saleId: s.id, saleNo: s.sale_no, version: s.updated_at, orderType: Number(s.order_type) || 1, tableId: s.tables[0] ? s.tables[0].table_id : (s.table_id || null),
       tableName: s.orders_table_text || '', persons: s.tables[0] ? s.tables[0].persons : 1, customerId: s.customer_id, customerName: s.customer_name,
       waiterId: s.waiter_id, waiterName: s.waiter_name,
       discount: s.sub_total_discount_type === 'percentage' && s.sub_total_discount_value && !String(s.sub_total_discount_value).endsWith('%') ? s.sub_total_discount_value + '%' : (s.sub_total_discount_value || ''),
@@ -567,14 +567,23 @@
     saving = true;
     try {
       const r = await api.call('pos:save', {
-        saleId: order.saleId, action, orderType: order.orderType, tableId: order.tableId, tableName: order.tableName, persons: order.persons,
+        saleId: order.saleId, version: order.version, action, orderType: order.orderType, tableId: order.tableId, tableName: order.tableName, persons: order.persons,
         customerId: order.customerId, customerName: order.customerName, waiterId: order.waiterId, waiterName: order.waiterName,
         discount: order.discount, charge: order.charge, tips: order.tips, payments, given,
         lines: order.lines.map((l) => ({ id: l.id, food_menu_id: l.food_menu_id, menu_name: l.menu_name, qty: l.qty, menu_unit_price: l.menu_unit_price, modifiers: l.modifiers, discount: l.discount, menu_note: l.menu_note, kot_qty: l.kot_qty, kitchen_id: l.kitchen_id, kitchen_name: l.kitchen_name })),
       });
+      if (r && r.stale) { await reloadCart(); return null; }
       if (!r || r.ok === false) { toast((r && r.error) || 'Could not save', 'error', 5000); return null; }
       return r;
     } finally { saving = false; }
+  }
+
+  // Another till changed the order that is open here: show it as it is now, and keep what was just added here.
+  async function reloadCart() {
+    const added = order.lines.filter((l) => !l.id); const no = order.saleNo;
+    const s = await loadIntoCart(order.saleId); if (!s) return;
+    if (added.length) { order.lines.push(...added); renderCart(); }
+    toast(`Order ${no} was changed on another till. This is the order now${added.length ? ', with the items you just added' : ''}. Check it and press again.`, 'info', 8000);
   }
 
   // like the website: a waiter is needed, and a Dine In order needs a table
@@ -867,6 +876,15 @@
       flag.classList.toggle('rj-bad', !b.on || b.ok === false);
     }
     a.title += b.on ? `\nBackup server: ${b.ok === false ? 'not reachable' + (b.lastError ? ' (' + b.lastError + ')' : '') : 'connected'}\nWaiting for the backup: ${b.pending || 0}` : '\nBackup server: NOT SET UP (Settings > 6)';
+    // other tills: how many are connected, and a clear flag when this till can only see its own people's orders
+    const n = st.lan || { tills: [] }; const lf = $('#rj_lan_flag'); const blind = st.signedIn && !st.seesAll && !n.tills.length;
+    if (lf) {
+      lf.textContent = blind ? 'Own orders only' : n.tills.length ? n.tills.length + (n.tills.length === 1 ? ' till' : ' tills') : '';
+      lf.style.display = lf.textContent ? '' : 'none'; lf.classList.toggle('rj-bad', !!blind);
+    }
+    a.title += n.tills.length ? '\nSharing orders directly with: ' + n.tills.map((t) => t.name).join(', ') : n.on && !n.ready ? '\nOther tills: no shared code yet (Settings > 7)' : n.on ? '\nOther tills: none found on this network' : '\nOther tills: direct sharing is off (Settings > 7)';
+    if (blind) a.title += "\nThis till may not show other people's orders: a cashier must sign in here once while online, or the tills must be connected (Settings > 7).";
+    if (st.deletes) a.title += `\nSales waiting to be deleted on the website: ${st.deletes}`;
     $('#sync_online i').classList.toggle('fa-spin', !!st.syncing);
     $('#rj_refresh i').classList.toggle('rj-pulse', !!st.pulling);
   }
@@ -971,9 +989,10 @@
     api.on('running-changed', (info) => {
       loadRunning();
       const mod = (info && info.modified) || [];
-      if (order && order.saleNo && mod.includes(order.saleNo)) toast(`Order ${order.saleNo} was changed on the website or another till. Open it again to see the changes.`, 'info', 6000);
-      else if (mod.length) toast(`Order ${mod.join(', ')} updated from the website`, 'info', 2500);
+      if (order && order.saleNo && mod.includes(order.saleNo)) toast(`Order ${order.saleNo} was changed on another till. The new version is shown when you save.`, 'info', 6000);
+      else if (mod.length) toast(`Order ${mod.join(', ')} updated from another till`, 'info', 2500);
     });
+    api.on('order-conflict', (x) => toast(x.kept ? `Order ${x.saleNo} was cancelled on another till while it was being changed here, so it is still open. Cancel it again if it is not needed.` : x.closed ? `Order ${x.saleNo} was closed on another till while it was being changed. Check that everything was paid.` : `Order ${x.saleNo} was changed on two tills at the same time${x.merged ? ', so it now has the items of both' : ''}. Open it and check the items.`, 'error', 15000));
     setInterval(renderRunning, 30000);
   }
 
