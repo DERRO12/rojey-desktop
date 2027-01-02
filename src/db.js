@@ -313,7 +313,7 @@ class Db {
 
   // ---- running orders shared with the website (tbl_kitchen_sales there) ---------------------
   kitchenPending(limit = 20) {
-    return this.db.prepare("SELECT id, sale_no, user_id, updated_at, kitchen_sync, sync_status FROM tbl_sales WHERE kitchen_sync IN ('pending','cancel','delete') ORDER BY updated_at LIMIT ?").all(limit);
+    return this.db.prepare("SELECT id, sale_no, user_id, updated_at, kitchen_sync, sync_status, customer_id FROM tbl_sales WHERE kitchen_sync IN ('pending','cancel','delete') ORDER BY updated_at LIMIT ?").all(limit);
   }
   // a running order whose items were all paid as split bills: closed here, and taken off the website
   closeSplitParent(id) {

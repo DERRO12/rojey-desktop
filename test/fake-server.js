@@ -164,6 +164,7 @@ function createFakeServer() {
     }
     if (p.startsWith('Sale/') && !S.registerOpen[user.id]) return redirect(res, base + 'Register/openRegister');
     if (p === 'Sale/push_online') {
+      const no0 = JSON.parse(form.orders).sale_no; S.enter(no0); res.on('close', () => S.leave(no0));
       if (S.pushDelayMs) await new Promise((r) => setTimeout(r, S.pushDelayMs));
       S.pushCount++;
       const order = JSON.parse(form.orders);
@@ -177,6 +178,9 @@ function createFakeServer() {
     if (p === 'Sale/add_kitchen_sale_by_ajax') {
       S.kitchenPushCount++;
       const o = JSON.parse(form.order);
+      S.enter(o.sale_no); res.on('close', () => S.leave(o.sale_no));
+      if (S.kitchenDelayMs) await new Promise((r) => setTimeout(r, S.kitchenDelayMs));
+      if (S.refuse && S.refuse(o)) { S.refused = (S.refused || 0) + 1; res.writeHead(500); return res.end(''); }
       S.kitchen.set(o.sale_no, { content: form.order, user_id: user.id });
       res.writeHead(200, { 'Content-Type': 'application/json' }); return res.end(JSON.stringify({ status: true }));
     }
@@ -200,7 +204,9 @@ function createFakeServer() {
       res.writeHead(200, { 'Content-Type': 'application/json' }); return res.end(JSON.stringify({ draw: 1, recordsTotal: rows.length, recordsFiltered: rows.length, data: rows }));
     }
     if (p === 'Sale/add_cancel_audit_report') {
-      const o = JSON.parse(form.order); S.kitchen.delete(o.sale_no);
+      const o = JSON.parse(form.order);
+      // like the website: no running order with this number -> its "order deleted" note has no order id -> error 500
+      if (!S.kitchen.delete(o.sale_no)) { S.cancel500 = (S.cancel500 || 0) + 1; res.writeHead(500); return res.end(''); }
       res.writeHead(200); return res.end('');
     }
     if (p === 'Sale/get_all_running_order_for_new_pc') {
@@ -213,6 +219,11 @@ function createFakeServer() {
     }
     res.writeHead(404); res.end('not found ' + p);
   });
+
+  // the same order must never be sent twice at once
+  const inside = new Map(); S.overlaps = [];
+  S.enter = (no) => { inside.set(no, (inside.get(no) || 0) + 1); if (inside.get(no) > 1) S.overlaps.push(no); };
+  S.leave = (no) => inside.set(no, inside.get(no) - 1);
 
   // another till places a running order on the website
   S.addRemoteRunning = (saleNo, userId = 5) => {
