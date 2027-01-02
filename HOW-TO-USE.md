@@ -1,4 +1,4 @@
-# Rojey POS 2.9.0: how to use
+# Rojey POS 2.9.1: how to use
 
 Rojey POS 2.5 is a till program for Windows. It has its own database, so it keeps working when there is no internet. It sends everything to your website (pos.rojeycreamery.com) by itself when the internet is back. Nothing on the website needs to change.
 

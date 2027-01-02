@@ -155,7 +155,7 @@ async function probe() {
     online = ok;
     log('connection: ' + (ok ? 'ONLINE' : 'OFFLINE'));
     pushStatus();
-    if (ok) { kick(); if (current) backgroundPull(); }
+    if (ok) { shareRetry.now(); paidRetry.now(); kick(); if (current) backgroundPull(); }
   }
 }
 
@@ -167,7 +167,12 @@ const BROKEN_RETRY_MS = Number(process.env.ROJEY_BROKEN_RETRY_MS) || 60 * 1000;
 function usable(a) { return !!(a && a.creds && (!a.broken || Date.now() - a.broken > BROKEN_RETRY_MS)); }
 function accountById(id) { const a = id && store.sec.accounts[id]; return a ? { id, ...a } : null; }
 
+const signingIn = new Map();   // account id -> the sign-in going on now (two at once would clear each other's cookies)
 async function ensureSession(account) {
+  if (!signingIn.has(account.id)) signingIn.set(account.id, openSession(account).finally(() => signingIn.delete(account.id)));
+  return signingIn.get(account.id);
+}
+async function openSession(account) {
   // Every website sign-in writes a row in the website's login log (and closes the person's open one),
   // so the till keeps using its session until the website itself says it has ended.
   if (server.loggedIn.get(account.id)) return true;
@@ -262,7 +267,7 @@ function websiteLogout(account, userId) {
     logoutWait.delete(account);
     if (current && current.account === account) return;           // signed in again: keep the session
     const waiting = db.pendingSales(1000).some((p) => Number(p.user_id) === Number(userId)) || db.kitchenPending(1000).some((k) => Number((db.saleById(k.id) || {}).user_id) === Number(userId));
-    if ((waiting || !online || state.syncing) && Date.now() - t0 < 6 * 3600 * 1000) { logoutWait.set(account, setTimeout(tryNow, 15000)); return; }
+    if ((waiting || !online || state.syncing || sending.size) && Date.now() - t0 < 6 * 3600 * 1000) { logoutWait.set(account, setTimeout(tryNow, 15000)); return; }
     if (!server.loggedIn.get(account)) return;
     const r = await server.logoutWebsite(account).catch((e) => ({ ok: false, error: e.message }));
     log('website sign-out for ' + ((store.sec.accounts[account] || {}).name || account) + ': ' + (r.ok ? 'done' : r.error));
@@ -313,6 +318,7 @@ async function signIn(creds) {
   log('signed in: ' + current.name + ' (' + (verifiedOnline ? 'online' : 'offline') + ')');
   if (verifiedOnline && db.hasMenu()) backgroundPull();
   webBackup.next = 0;
+  shareRetry.now(); paidRetry.now();    // orders that waited for this person's sign-in
   state.lastRunningPull = 0;            // running orders straight away
   kick();
   return { ok: true, user: publicUser() };
@@ -510,13 +516,15 @@ function saveOrder(input) {
 }
 
 // ---------------------------------------------------------------------------------------------
-// sync: one worker, one order at a time, so the website never gets the same order twice at once
+// sync. Running orders and paid sales go up separately, so neither waits for the other; `sending` makes sure
+// the website never gets the same order twice at once.
 const RUNNING_PULL_MS = Number(process.env.ROJEY_RUNNING_MS) || 2500;
 const MASTER_PULL_MS = Number(process.env.ROJEY_MASTER_MS) || 30 * 1000;
 let kickTimer = null;
 function kick() {
   clearTimeout(kickTimer);
   kickTimer = setTimeout(() => {
+    shareRunning();
     // a change while an upload run is busy: run again the moment it ends, not at the next tick
     if (state.syncing) state.again = true; else syncOnce().catch((e) => log('sync error ' + e.message));
     if (bstate.running) bstate.again = true; else if (backup) backupOnce().catch((e) => log('backup error ' + e.message));
@@ -556,9 +564,11 @@ async function withAccount(userId, fn, strict, fallback) {
 
 async function attempts(acc, fn) {
   for (let attempt = 0; attempt < 3; attempt++) {
+    const session = server.loggedIn.get(acc.id);
     const r = await fn(acc.id);
     if (r && typeof r === 'object') r.by = Number(acc.userId) || null;
-    if (r.state === 'login') { server.loggedIn.delete(acc.id); if (!(await ensureSession(acc))) return { state: 'error', text: 'Sign-in on the website failed' }; continue; }
+    // (another upload may have signed in again meanwhile: then that new session is used, not closed)
+    if (r.state === 'login') { if (server.loggedIn.get(acc.id) === session) server.loggedIn.delete(acc.id); if (!(await ensureSession(acc))) return { state: 'error', text: 'Sign-in on the website failed' }; continue; }
     if (r.state === 'register') {
       if (!store.cfg.autoOpenRegister) return { state: 'error', text: 'Register closed on the website' };
       await server.openRegister(acc.id, null, store.cfg.counterId);
@@ -575,8 +585,88 @@ let syncRun = 0;
 const requeuedAt = new Map();   // sale id -> when it was last sent again for the right person
 async function stillOnline() { try { return await server.ping(6000); } catch { return false; } }
 
+// An order the website refuses waits longer after each try (5 s, 10 s, 20 s ... 5 min), so it never takes the
+// turn of a good one. Nothing is given up: it stays in the database and is tried until the website takes it.
+// A change to the order, the sync button or a restart tries it at once.
+const RETRY_FIRST_MS = Number(process.env.ROJEY_RETRY_MS) || 5000;
+const RETRY_MAX_MS = 5 * 60 * 1000;
+class Retry {
+  constructor(free) { this.free = free; this.map = new Map(); }   // free: failures before it starts to wait
+  entry(o) { const e = this.map.get(o.id); return e && e.ver === o.updated_at ? e : null; }
+  failed(o) {
+    const n = ((this.entry(o) || {}).n || 0) + 1;
+    const wait = n <= this.free ? 0 : Math.min(RETRY_MAX_MS, RETRY_FIRST_MS * 2 ** Math.min(n - this.free - 1, 10));
+    this.map.set(o.id, { ver: o.updated_at, n, next: Date.now() + wait, wait });
+    return wait;
+  }
+  done(o) { this.map.delete(o.id); }
+  tries(o) { return (this.entry(o) || {}).n || 0; }
+  ready(o) { const e = this.entry(o); return !e || Date.now() >= e.next || e.next - Date.now() > RETRY_MAX_MS; }   // (the clock was set back)
+  now() { for (const e of this.map.values()) e.next = 0; }
+}
+const shareRetry = new Retry(0);
+const paidRetry = new Retry(2);      // the 3rd try may use another sign-in (see withAccount), so the first ones are quick
+const sending = new Set();           // ids of the orders being sent now
+
+// Running orders -> the website, so the kitchen screen and the other tills see them. Two new orders at a time,
+// plus one lane only for orders that failed before: whatever those do, a new order goes out at once.
+const lanes = { fresh: 0, retry: 0 };
+const LANES = { fresh: 2, retry: 1 };
+function nextToShare(lane) {
+  // (customer_id below 0: its new customer is not on the website yet)
+  return db.kitchenPending(1000).find((k) => Number(k.customer_id) >= 0 && !sending.has(k.id) && (shareRetry.tries(k) ? 'retry' : 'fresh') === lane && shareRetry.ready(k));
+}
+function shareRunning() {
+  if (!online || !store.cfg.baseUrl) return;
+  for (const lane of ['fresh', 'retry']) {
+    while (lanes[lane] < LANES[lane] && nextToShare(lane)) {
+      lanes[lane]++;
+      shareLane(lane).catch((e) => log('order share error ' + e.message)).finally(() => { lanes[lane]--; });
+    }
+  }
+}
+async function shareLane(lane) {
+  const skip = new Set();
+  while (online) {
+    const k = nextToShare(lane);
+    if (!k || skip.has(k.id)) return;
+    sending.add(k.id);
+    try { if (!(await shareOrder(k))) skip.add(k.id); } finally { sending.delete(k.id); }
+    if ((db.saleById(k.id) || {}).sync_status === 'pending') kick();      // paid meanwhile: the sale can go up now
+  }
+}
+async function shareOrder(k) {
+  const sale = db.saleById(k.id);
+  const json = buildOrderJson(sale, posSettings(), { running: true });
+  const what = { cancel: 'cancelled order', delete: 'split order' }[k.kitchen_sync] || 'running order';
+  const t0 = Date.now();
+  const r = await withAccount(sale.user_id, async (acc) => {
+    if (k.kitchen_sync === 'delete') return server.mergeDelete(acc, sale.sale_no);
+    if (k.kitchen_sync !== 'cancel') return server.kitchenPush(acc, json);
+    const x = await server.kitchenCancel(acc, json);
+    // The website answers 500 to a cancel when it no longer has the order as running (its "order deleted" note needs
+    // the order's id). Taking it off the running orders is all that is left to do, and this call does only that.
+    if (x.state === 'error' && x.text === 'HTTP 500') {
+      const y = await server.mergeDelete(acc, sale.sale_no);
+      if (y.state === 'ok') { log('cancelled order ' + sale.sale_no + ': the website had already closed it'); return y; }
+    }
+    return x;
+  }).catch((e) => ({ state: 'error', text: e.message, network: true }));
+  if (r.state === 'ok') {
+    shareRetry.done(k);
+    db.kitchenDone(sale.id, sale.updated_at, k.kitchen_sync);
+    log(what + ' ' + sale.sale_no + ' on the website (' + ((Date.now() - t0) / 1000).toFixed(1) + ' s)');
+    return true;
+  }
+  const wait = shareRetry.failed(k);
+  log(what + ' share failed ' + sale.sale_no + ': ' + r.text + ' (next try in ' + Math.round(wait / 1000) + ' s)');
+  if (r.network && online && !(await stillOnline())) { online = false; log('connection: OFFLINE (order share)'); pushStatus(); }
+  return false;
+}
+
 async function syncOnce(limit = 25) {
   if (!online || !store.cfg.baseUrl) return;
+  shareRunning();
   if (state.syncing) {
     if (Date.now() - state.syncStarted < SYNC_STUCK_MS) return;
     log('upload run was stuck for ' + Math.round((Date.now() - state.syncStarted) / 1000) + 's; starting a new one');
@@ -590,7 +680,7 @@ async function syncOnce(limit = 25) {
       if (!online) break;
       const r = await withAccount(current ? current.userId : null, (acc) => server.saveCustomer(acc, c)).catch((e) => ({ state: 'error', text: e.message }));
       const newId = r.state === 'ok' && r.json && Number(r.json.customer_id);
-      if (newId) { db.customerSynced(c.id, newId); log('customer ' + c.name + ' saved on the website (' + newId + ')'); send('catalog-changed', {}); }
+      if (newId) { db.customerSynced(c.id, newId); shareRunning(); log('customer ' + c.name + ' saved on the website (' + newId + ')'); send('catalog-changed', {}); }
       else log('customer upload failed ' + c.name + ': ' + (r.text || r.state));
     }
     // 0b) sales the website has under the wrong person: send again with the seller's own sign-in
@@ -604,39 +694,36 @@ async function syncOnce(limit = 25) {
       store.saveConfig({ reupload253: true });
       if (n) log('sending ' + n + ' recent sale(s) again so website reports show who invoiced them');
     }
-    // 1a) running orders (first: they are what the kitchen and the other tills wait for) -> shared with the website so the kitchen screen and other tills see them
-    for (const k of db.kitchenPending(limit)) {
-      if (!online || run !== syncRun) break;
-      const sale = db.saleById(k.id);
-      if (Number(sale.customer_id) < 0) continue;
-      const json = buildOrderJson(sale, s, { running: true });
-      const r = await withAccount(sale.user_id, (acc) => (k.kitchen_sync === 'cancel' ? server.kitchenCancel(acc, json) : k.kitchen_sync === 'delete' ? server.mergeDelete(acc, sale.sale_no) : server.kitchenPush(acc, json)))
-        .catch((e) => ({ state: 'error', text: e.message }));
-      if (r.state === 'ok') db.kitchenDone(sale.id, sale.updated_at, k.kitchen_sync);
-      else log('running order share failed ' + sale.sale_no + ': ' + r.text);
-    }
+    // (running orders have their own lanes: shareRunning)
     // 1) paid orders -> Sale/push_online (same upload the web POS uses; the website updates by sale_no, so a repeat never doubles)
-    for (const p of db.pendingSales(limit)) {
-      if (!online || run !== syncRun) break;
+    // the list is read again after every sale, so a sale made meanwhile goes before the older ones
+    const tried = new Set();
+    while (tried.size < limit && online && run === syncRun) {
+      const p = db.pendingSales(1000).find((x) => !tried.has(x.id) && !sending.has(x.id) && paidRetry.ready(x));
+      if (!p) break;
+      tried.add(p.id);
       const sale = db.saleById(p.id);
       if (Number(sale.customer_id) < 0) continue;     // its new customer is not on the website yet
-      const json = buildOrderJson(sale, s);
-      const r = await withAccount(sale.user_id, async (acc) => {
-        const x = await server.push(acc, json, sale.id);
-        return x === 'ok' ? { state: 'ok' } : x === 'login' || x === 'register' ? { state: x } : { state: 'error', text: x.replace(/^error:/, '') };
-      }, true, (p.sync_attempts || 0) >= 2).catch((e) => ({ state: 'error', text: e.message, network: true }));
-      if (r.state === 'ok') {
-        db.markSynced(sale.id, sale.updated_at, store.cfg.baseUrl, json, r.by);
-        if (r.by && Number(r.by) !== Number(sale.user_id)) log('sale ' + sale.sale_no + ' uploaded with another sign-in; it is sent again as ' + sale.user_name + ' when that sign-in works');
-        db.log(sale.sale_no, 'ok', '');
-        state.lastSync = Date.now(); state.lastError = '';
-      } else {
-        db.markFailed(sale.id, r.text); db.log(sale.sale_no, 'error', r.text);
-        state.lastError = sale.sale_no + ': ' + r.text; log('upload failed ' + state.lastError);
-        // a slow answer for one order must not stop the others: stop only if the website is really unreachable
-        if (r.network && !(await stillOnline())) { online = false; log('connection: OFFLINE (upload)'); pushStatus(); break; }
-      }
-      pushStatus();
+      sending.add(p.id);
+      try {
+        const json = buildOrderJson(sale, s);
+        const r = await withAccount(sale.user_id, async (acc) => {
+          const x = await server.push(acc, json, sale.id);
+          return x === 'ok' ? { state: 'ok' } : x === 'login' || x === 'register' ? { state: x } : { state: 'error', text: x.replace(/^error:/, '') };
+        }, true, (p.sync_attempts || 0) >= 2).catch((e) => ({ state: 'error', text: e.message, network: true }));
+        if (r.state === 'ok') {
+          paidRetry.done(p); db.markSynced(sale.id, sale.updated_at, store.cfg.baseUrl, json, r.by);
+          if (r.by && Number(r.by) !== Number(sale.user_id)) log('sale ' + sale.sale_no + ' uploaded with another sign-in; it is sent again as ' + sale.user_name + ' when that sign-in works');
+          db.log(sale.sale_no, 'ok', '');
+          state.lastSync = Date.now(); state.lastError = '';
+        } else {
+          paidRetry.failed(p); db.markFailed(sale.id, r.text); db.log(sale.sale_no, 'error', r.text);
+          state.lastError = sale.sale_no + ': ' + r.text; log('upload failed ' + state.lastError);
+          // a slow answer for one order must not stop the others: stop only if the website is really unreachable
+          if (r.network && !(await stillOnline())) { online = false; log('connection: OFFLINE (upload)'); pushStatus(); break; }
+        }
+        pushStatus();
+      } finally { sending.delete(p.id); }
     }
     // 2) orders saved by the previous version of the app
     for (const o of db.legacyPending()) {
@@ -702,6 +789,9 @@ async function syncAll() {
   const t0 = Date.now();
   while (state.syncing && Date.now() - t0 < 90 * 1000 && Date.now() - state.syncStarted < SYNC_STUCK_MS) await new Promise((r) => setTimeout(r, 250));
   state.lastRunningPull = 0;
+  shareRetry.now(); paidRetry.now();
+  shareRunning();
+  while ((lanes.fresh || lanes.retry) && Date.now() - t0 < 90 * 1000) await new Promise((r) => setTimeout(r, 100));
   const waiting = () => { const c = db.syncCounts(); return c.pending + db.kitchenPending(1000).length + db.legacyPending().length; };
   for (let i = 0; i < 50 && online; i++) {
     const before = waiting();
@@ -1071,8 +1161,9 @@ async function autoInstall() {
   clearTimeout(installWait); installWait = null;
   if (!updater || !updater.canInstall() || (store.cfg.autoUpdate === false && !updater.state.mandatory)) return;
   // never in the middle of anything: every order must be on the website (and in the backup) first
-  const waitingNow = db.syncCounts().pending + db.kitchenPending(1000).length + db.legacyPending().length + (backup && backup.enabled() && bstate.ok !== false ? db.backupCount() : 0);
-  if (state.syncing || bstate.running || (waitingNow && online)) { installWait = setTimeout(autoInstall, 5000); return; }
+  // (a running order the website keeps refusing stays in the database and is no reason to miss an update)
+  const waitingNow = db.syncCounts().pending + db.kitchenPending(1000).filter((k) => shareRetry.tries(k) < 3).length + db.legacyPending().length + (backup && backup.enabled() && bstate.ok !== false ? db.backupCount() : 0);
+  if (state.syncing || sending.size || bstate.running || (waitingNow && online)) { installWait = setTimeout(autoInstall, 5000); return; }
   if (!current) { updater.install(true, 'nobody signed in'); return; }
   let idle = false;
   try { idle = !!(win && !win.isDestroyed() && await win.webContents.executeJavaScript('typeof window.__rjIdle === "function" ? window.__rjIdle() : false', true)); } catch { idle = false; }
@@ -1410,6 +1501,7 @@ app.whenReady().then(() => {
   setInterval(() => backupOnce().catch((e) => log('backup error ' + e.message)), Number(process.env.ROJEY_SYNC_MS) || 3000);
   // changes made on the website (menu, prices, tables, users, permissions) arrive by themselves
   setInterval(() => { if (current && online && Date.now() - db.get('last_pull', 0) > MASTER_PULL_MS - 1000) backgroundPull(); }, Math.min(MASTER_PULL_MS, 30000));
+  setInterval(shareRunning, 1000);
   setInterval(runningTick, 500);
   setInterval(() => { if (!state.syncing) verifyUploads().catch((e) => log('upload check failed: ' + e.message)); }, 10000);
   setInterval(pushStatus, 5000);
