@@ -40,6 +40,7 @@ module.exports = async function backupTests({ page, A, call, check, waitFor, onP
   check('backup test finds the website tables', t2.ok && t2.sales === 0, t2);
   const sv = await call(page, 'backup:save', cfgDirect);
   check('admin saves the backup server (passwords never sent back)', sv.ok && sv.cfg.enabled && sv.cfg.hasDbPassword && !('dbPassword' in sv.cfg), sv);
+  check('with the backup login the tills find each other without a code', (await call(page, 'lan:get')).viaBackup === true);
   check('sales already on this till are copied to the backup', await waitFor(async () => (await saleNos()).length >= 10, 40000), (await saleNos()).length);
 
   const bk1 = await call(page, 'pos:save', { action: 'pay', orderType: 1, lines: [{ food_menu_id: 10, qty: 2 }, { food_menu_id: 21, qty: 1 }] });
@@ -76,6 +77,18 @@ module.exports = async function backupTests({ page, A, call, check, waitFor, onP
   check('a sale missing in the backup is found and written again by itself', await waitFor(async () => (await saleNos()).includes(bk3.saleNo), 30000));
   const dup = await q(`SELECT sale_no, COUNT(*) n FROM ${dbName}.tbl_sales GROUP BY sale_no HAVING n > 1`);
   check('no sale twice in the backup', dup.length === 0, dup);
+
+  // 2.10: a finished sale an admin deletes: off the website and every report, still in the backup marked as deleted
+  const del1 = await call(page, 'pos:save', { action: 'pay', orderType: 2, lines: [{ food_menu_id: 11, qty: 1 }] });
+  await waitFor(async () => A.S.sales.has(del1.saleNo) && (await saleNos()).includes(del1.saleNo), 20000);
+  const burst = Promise.all([1, 2, 3].map(() => call(page, 'pos:save', { action: 'pay', orderType: 2, lines: [{ food_menu_id: 10, qty: 1 }] })));
+  const dr = await call(page, 'sales:delete', del1.saleNo);
+  const state = async (no) => (await q(`SELECT del_status FROM ${dbName}.tbl_sales WHERE sale_no=?`, [no])).map((r) => r.del_status).join();
+  check('an admin deletes a sale: gone from the website, marked deleted in the backup', dr.ok && await waitFor(async () => !A.S.sales.has(del1.saleNo) && (await state(del1.saleNo)) === 'Deleted', 20000), [dr, await state(del1.saleNo)]);
+  const others = (await burst).map((x) => x.saleNo);
+  check('sales made at the same moment all reach the website and the backup', await waitFor(async () => { const l = await saleNos(); return others.every((n) => l.includes(n) && A.S.sales.has(n)); }, 20000), others);
+  await new Promise((r) => setTimeout(r, 7000));
+  check('the proof check does not send the deleted sale again', !A.S.sales.has(del1.saleNo) && (await state(del1.saleNo)) === 'Deleted', await state(del1.saleNo));
 
   // reports from the backup
   const bsum = (await q(`SELECT COUNT(*) n, SUM(total_payable) t FROM ${dbName}.tbl_sales WHERE order_status=3 AND del_status='Live'`))[0];

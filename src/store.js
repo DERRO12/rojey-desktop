@@ -20,6 +20,8 @@ const DEFAULTS = {
   taxesOn: false,
   taxNames: [],            // which taxes (VAT, CGST, SGST…) an admin ticked; any tax not ticked is never added or shown          // taxes (VAT) are added only when an admin turns them on here or on the website
   autoUpdate: true,        // download new versions from GitHub by themselves; an admin installs them
+  lanOn: true,             // share running orders directly with the other tills on this network (src/lan.js)
+  tillId: '',
   updateRepo: 'DERRO12/rojey-desktop',
   zoomLevel: null,         // screen size, changed with Ctrl + / Ctrl - (null: chosen from the screen size)
   terminalCode: '',
@@ -38,6 +40,7 @@ class Store {
       this.cfg.terminalCode = 'D' + crypto.randomBytes(1).toString('hex').slice(0, 1).toUpperCase();
       this.saveConfig({});
     }
+    if (!this.cfg.tillId) this.saveConfig({ tillId: crypto.randomBytes(8).toString('hex') });
     this.sec = this._readSecure();
     this.sec.accounts = this.sec.accounts || {};   // identity -> { userId, salt, hash, secret, name, role, designation, savedAt }
   }

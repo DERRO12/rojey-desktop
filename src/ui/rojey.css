@@ -339,3 +339,4 @@ body.rj-pos #order_details_holder .inside_single_order_container:not(.active) { 
 
 .rj-backup-flag { margin-left: 4px; padding: 0 5px; border-radius: 3px; background: rgba(0,0,0,.25); font-size: 11px; }
 .rj-backup-flag.rj-bad { background: #b00020; color: #fff; animation: rjpulse 1.5s infinite; }
+.rj-warn { color: #b00020; }

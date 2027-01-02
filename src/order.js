@@ -2,6 +2,16 @@
 // from an order saved in the local database.
 function s(v) { return v == null ? '' : String(v); }
 
+// What the order says, in short. If the website's screen edits a till's order and keeps the version field,
+// this no longer fits and the order counts as changed on the website.
+function orderSum(o) {
+  const v = (x) => (x == null ? '' : typeof x === 'object' ? JSON.stringify(x) : String(x));
+  const list = (x) => { if (typeof x !== 'string') return x || []; try { return JSON.parse(x) || []; } catch { return []; } };
+  const t = [o.order_type, o.waiter_id, o.customer_id, o.sub_total_discount_value, o.sub_total_discount_type, o.delivery_charge, o.tips_amount, o.total_payable].map(v);
+  for (const x of list(o.orders_table)) t.push(v(x.table_id));
+  for (const i of list(o.items)) t.push(...[i.food_menu_id, i.qty, i.menu_unit_price, i.modifiers_id, i.item_note].map(v));
+  return require('crypto').createHash('sha1').update(t.join('|')).digest('hex').slice(0, 12);
+}
 function buildOrderJson(sale, settings, { running = false } = {}) {
   const p = Number(settings.precision != null ? settings.precision : 2);
   const fx = (v) => (Number(v) || 0).toFixed(p);
@@ -116,6 +126,9 @@ function buildOrderJson(sale, settings, { running = false } = {}) {
     order.due_amount = '0';
     order.payment_object = JSON.stringify(JSON.stringify([]));
     order.paid_date_time = '';
+    // for the other tills: which version of the order this is (the website only stores it)
+    order.rj = { ver: Number(sale.lan_ver) || 0, till: s(sale.lan_till), base: s(sale.lan_base), splits: Number(sale.split_count) || 0 };
+    order.rj.sum = orderSum(order);
   }
   return JSON.stringify(order);
 }
@@ -154,6 +167,7 @@ function parseServerOrder(o) {
     },
     discount: s(o.sub_total_discount_type) === 'percentage' && s(o.sub_total_discount_value) && !s(o.sub_total_discount_value).endsWith('%') ? s(o.sub_total_discount_value) + '%' : s(o.sub_total_discount_value),
     charge: s(o.delivery_charge), tips: s(o.tips_amount),
+    rj: o.rj && Number(o.rj.ver) > 0 && s(o.rj.sum) === orderSum(o) ? { ver: Number(o.rj.ver), till: s(o.rj.till), base: s(o.rj.base), splits: Number(o.rj.splits) || 0 } : null,
     table: tables[0] && tables[0].table_id ? { table_id: Number(tables[0].table_id), persons: Number(tables[0].persons) || 1 } : null,
     lines,
   };

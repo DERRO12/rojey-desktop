@@ -91,6 +91,19 @@
     <button class="rj-btn rj-blue" id="bkTest" type="button">Test connection</button> <button class="rj-btn rj-primary" id="bkSave" type="button">Save backup server</button>
     <p class="rj-hint" id="bkMsg"></p>
   </div>
+  <div class="rj-card rj-section" id="lanSec" style="display:none">
+    <h3>7. Other tills on this network</h3>
+    <p class="rj-hint">Tills on the same network find each other by themselves and share running orders directly, usually in under a second, even with no internet. The website still gets every order as before. Only tills of the same website and outlet that know the same secret can connect.</p>
+    <label class="rj-field"><input type="checkbox" id="lanOn" style="display:inline;width:auto"> Share orders directly with the other tills</label>
+    <p class="rj-hint" id="lanMsg"></p>
+    <p class="rj-hint" id="lanHow"></p>
+    <div class="rj-row">
+      <label class="rj-field">Tills code <input type="text" id="lanCode" placeholder="not needed when all tills have the backup server" style="width:330px" autocomplete="off" spellcheck="false"></label>
+      <button class="rj-btn rj-grey" id="lanNew" type="button">Make a code</button>
+    </div>
+    <button class="rj-btn rj-primary" id="lanSave" type="button">Save tills settings</button>
+    <button class="rj-btn rj-blue" id="lanFw" type="button" style="display:none">Allow through Windows Firewall</button>
+  </div>
 </div>
 <script src="common.js"></script>
 <div class="rj-credit rj-credit-dark">Designed by <b>Derrick Mugooba</b> &middot; Mauzo Books &middot; <b>0755933629</b></div>

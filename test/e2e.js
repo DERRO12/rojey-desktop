@@ -42,7 +42,7 @@ async function launch() {
   const app = await electron.launch({
     executablePath: path.join(ROOT, 'node_modules/electron/dist/electron'),
     args: [ROOT, '--no-sandbox'],
-    env: { ...process.env, ROJEY_USER_DATA: USER_DATA, ROJEY_PRINT_DIR: PRINT_DIR, ROJEY_PROBE_MS: '700', ROJEY_SYNC_MS: '600', ROJEY_MASTER_MS: '4000', ROJEY_PERM_MS: '3000', ROJEY_VERIFY_MS: '3000', ROJEY_WEB_BACKUP_MS: '2000', ROJEY_BROKEN_RETRY_MS: '2000' },
+    env: { ...process.env, ROJEY_USER_DATA: USER_DATA, ROJEY_PRINT_DIR: PRINT_DIR, ROJEY_PROBE_MS: '700', ROJEY_SYNC_MS: '600', ROJEY_MASTER_MS: '4000', ROJEY_PERM_MS: '3000', ROJEY_VERIFY_MS: '3000', ROJEY_DELETE_MS: '3000', ROJEY_WEB_BACKUP_MS: '2000', ROJEY_BROKEN_RETRY_MS: '2000' },
   });
   const page = await app.firstWindow();
   page.on('pageerror', (e) => console.log('  [page error] ' + e.message));

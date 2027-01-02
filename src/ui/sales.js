@@ -1,5 +1,5 @@
 (function () {
-  const { $, esc, toast } = RJ; const api = window.rojey; const C = window.RojeyCalc;
+  const { $, esc, toast, confirmBox } = RJ; const api = window.rojey; const C = window.RojeyCalc;
   let S = {};
   const p = (n) => String(n).padStart(2, '0');
   const ymd = (d) => `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
@@ -19,19 +19,36 @@
     return f;
   }
 
+  // only a user with the role Admin sees this (the website checks the role again)
+  let canDelete = false;
+  const delLink = (no, total, running) => (canDelete ? ` <a href="#" class="rj-del" data-del="${esc(no)}" data-total="${esc(total)}"${running ? ' data-running="1"' : ''}>Delete</a>` : '');
+  async function askDelete(a) {
+    const no = a.dataset.del; const t = C.money(C.num(a.dataset.total), S);
+    const text = a.dataset.running ? `Delete the running order ${no} (${t}) on all tills and on the website? This cannot be undone.`
+      : `Delete the finished sale ${no} (${t})? It is taken off this till, the other tills, the website and the backup, and out of every report. This cannot be undone.`;
+    if (!(await confirmBox('Delete ' + no, text, 'Delete'))) return;
+    const r = await api.call('sales:delete', no, C.num(a.dataset.total));
+    if (!r || r.ok === false) toast((r && r.error) || 'Not deleted', 'error', 6000);
+    else toast(r.online ? `${no} deleted` : `${no} deleted here. It is deleted on the website as soon as the internet is back.`, 'success', 5000);
+    show(true);
+  }
+  function deletesLine(list) {
+    return (list || []).length ? `<span class="rj-warn">Waiting to be deleted on the website: ${list.map((d) => esc(d.sale_no) + (d.error ? ' (' + esc(d.error) + ')' : '')).join(', ')}</span>` : '';
+  }
+
   // every till's sales, as the website has them (and this till's sales not uploaded yet); refreshes by itself
   async function showWeb(quiet) {
     const f = range(); if (!f) return;
     const r = await api.call('sales:web', f);
     if (!r || r.ok === false || !Array.isArray(r.rows)) { if (!quiet) toast((r && r.error) || 'Could not load', 'error'); return; }
-    const rows = r.rows;
+    const rows = r.rows; canDelete = !!r.canDelete;
     const total = rows.reduce((a, x) => a + C.num(x.total), 0);
     const per = new Map(); for (const x of rows) { const k = x.user || '-'; const v = per.get(k) || { n: 0, t: 0 }; v.n++; v.t += C.num(x.total); per.set(k, v); }
-    $('#totals').innerHTML = `<span>Sales: <b>${rows.length}</b></span><span>Total: <b>${C.money(total, S)}</b></span><span>Updated: <b>${RJ.fmtTime(r.at)}</b></span>` + (r.error ? `<span class="rj-warn">${esc(r.error)}</span>` : '');
+    $('#totals').innerHTML = `<span>Sales: <b>${rows.length}</b></span><span>Total: <b>${C.money(total, S)}</b></span><span>Updated: <b>${RJ.fmtTime(r.at)}</b></span>` + (r.error ? `<span class="rj-warn">${esc(r.error)}</span>` : '') + deletesLine(r.deletes);
     $('#bywho').innerHTML = [...per.entries()].sort((a, b) => b[1].t - a[1].t).map(([k, v]) => `<span>${esc(k)}: <b>${v.n}</b> · <b>${C.money(v.t, S)}</b></span>`).join('');
-    $('#tbl').innerHTML = '<tr><th>Date &amp; time</th><th>Order</th><th>Type</th><th>Customer</th><th>Sold by</th><th>Payments</th><th class="r">Total</th><th>Where</th></tr>' +
+    $('#tbl').innerHTML = '<tr><th>Date &amp; time</th><th>Order</th><th>Type</th><th>Customer</th><th>Sold by</th><th>Payments</th><th class="r">Total</th><th>Where</th><th></th></tr>' +
       rows.map((x) => `<tr><td>${esc(x.date_time)}</td><td>${esc(x.sale_no)}</td><td>${esc(TYPES[x.type] || x.type || '')}</td><td>${esc(x.customer || '')}</td><td>${esc(x.user || '')}</td>
-        <td>${esc(x.payments || '')}</td><td class="r">${money(x.total)}</td><td><span class="rj-badge ${x.where === 'Website' ? 'synced' : 'pending'}">${esc(x.where)}</span></td></tr>`).join('');
+        <td>${esc(x.payments || '')}</td><td class="r">${money(x.total)}</td><td><span class="rj-badge ${x.where === 'Website' ? 'synced' : 'pending'}">${esc(x.where)}</span></td><td>${delLink(x.sale_no, x.total)}</td></tr>`).join('');
   }
 
   // reports from the backup server (every till, written there by this app)
@@ -98,7 +115,7 @@
       rows.map((r) => `<tr><td>${esc(r.date_time)}</td><td>${esc(r.sale_no)}</td><td>${TYPES[r.order_type] || ''}</td><td>${esc(r.orders_table_text || '')}</td>
         <td>${esc(r.customer_name || '')}</td><td>${esc(r.user_name || '')}</td><td>${esc(r.waiter_name || '')}</td><td class="r">${C.num(r.total_payable).toFixed(S.precision != null ? S.precision : 2)}</td>
         <td><span class="rj-badge ${r.sync_status}" title="${esc(r.sync_error || '')}">${LABEL[r.sync_status] || r.sync_status}</span></td>
-        <td>${r.sync_status !== 'running' ? `<a href="#" data-r="${r.id}">Reprint</a>` : ''}</td></tr>`).join('');
+        <td>${r.sync_status !== 'running' ? `<a href="#" data-r="${r.id}">Reprint</a>` : ''}${delLink(r.sale_no, r.total_payable, r.sync_status === 'running')}</td></tr>`).join('');
   }
 
   function setRange(from, to) {
@@ -118,8 +135,8 @@
   $('#all').onclick = () => setRange(null, null);
   $('#back').onclick = () => api.call('nav', 'pos');
   $('#sync').onclick = async () => { const st = await api.call('sync:now'); toast(st.online ? 'Synced' : 'No internet now. Orders will upload by themselves later.', st.online ? 'success' : 'info'); show(); };
-  $('#tbl').onclick = async (e) => { const a = e.target.closest('[data-r]'); if (!a) return; e.preventDefault(); const r = await api.call('pos:reprintReceipt', Number(a.dataset.r)); toast(r.ok === false ? r.error : 'Receipt sent to the printer', r.ok === false ? 'error' : 'success'); };
+  $('#tbl').onclick = async (e) => { const d = e.target.closest('[data-del]'); if (d) { e.preventDefault(); return askDelete(d); } const a = e.target.closest('[data-r]'); if (!a) return; e.preventDefault(); const r = await api.call('pos:reprintReceipt', Number(a.dataset.r)); toast(r.ok === false ? r.error : 'Receipt sent to the printer', r.ok === false ? 'error' : 'success'); };
   api.on('status', (st) => { $('#netline').textContent = (st.online ? 'Online' : 'Offline') + ` · waiting to upload: ${st.pending + (st.legacyPending || 0)} · last upload: ${RJ.fmtTime(st.lastSync)}` + (st.lastError ? ' · last problem: ' + st.lastError : ''); });
   api.call('sales:people').then((list) => { if (Array.isArray(list)) $('#who').innerHTML = '<option value="">Everyone</option>' + list.map((u) => `<option value="${u.id}">${esc(u.name)}</option>`).join(''); if (Array.isArray(list)) $('#wt').innerHTML = '<option value="">All</option>' + list.map((u) => `<option value="${u.id}">${esc(u.name)}</option>`).join(''); });
-  api.call('app:state').then((s) => { S = s.settings || {}; if (!(s.status && s.status.online)) $('#src').value = 'local'; $('#today').click(); });
+  api.call('app:state').then((s) => { S = s.settings || {}; canDelete = /^admin$/i.test((s.user && s.user.role) || ''); if (!(s.status && s.status.online)) $('#src').value = 'local'; $('#today').click(); });
 })();
